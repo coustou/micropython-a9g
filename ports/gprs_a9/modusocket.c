@@ -41,6 +41,7 @@
 #include "lib/netutils/netutils.h"
 
 #include "api_network.h"
+#include "ram_pointers.h"
 
 #include "stdio.h"
 
@@ -57,7 +58,7 @@ NORETURN static void exception_from_errno(int _errno) {
 }
 
 static inline void check_for_exceptions(void) {
-    mp_handle_pending();
+    MICROPY_EVENT_POLL_HOOK
 }
 
 // -------
@@ -178,7 +179,7 @@ mp_obj_t socket_make_new(const mp_obj_type_t *type, size_t n_args, size_t n_kw, 
 
     self->fd = LWIP_SOCKET(self->domain, self->type, self->proto);
     if (self->fd < 0) {
-        mp_raise_NotImplementedError("Failed to create the socket but the error is unknown");
+        mp_raise_OSError(EMFILE);
     }
     num_sockets_open ++;
     _socket_settimeout(self, UINT64_MAX);
@@ -237,7 +238,7 @@ STATIC mp_obj_t socket_connect(mp_obj_t self_in, mp_obj_t ipv4) {
     MP_THREAD_GIL_ENTER();
 
     if (r < 0) {
-        exception_from_errno(LWIP_ERRNO());
+        exception_from_errno(errno);
     }
 
     return mp_const_none;
@@ -246,16 +247,28 @@ STATIC mp_obj_t socket_connect(mp_obj_t self_in, mp_obj_t ipv4) {
 STATIC MP_DEFINE_CONST_FUN_OBJ_2(socket_connect_obj, &socket_connect);
 
 int _socket_send(socket_obj_t *sock, const char *data, size_t datalen) {
+    // lwip_write() on a BLOCKING socket can block far longer than SO_SNDTIMEO
+    // (vendor stack retransmits to a dead peer) — observed as a watchdog
+    // reset stuck in send ("ws send" freeze, F-0026). Gate every write with
+    // a bounded select() for writability, exactly like the recv path does:
+    // total wait is bounded by retries × SOCKET_POLL_US.
     int sentlen = 0;
-    for (int i=0; i<=sock->retries && sentlen < datalen; i++) {
-
-        MP_THREAD_GIL_EXIT();
-        int r = LWIP_WRITE(sock->fd, data + sentlen, datalen - sentlen);
-        MP_THREAD_GIL_ENTER();
-
-        int errno = LWIP_ERRNO();
-        if (r < 0 && errno != EWOULDBLOCK) exception_from_errno(errno);
-        if (r > 0) sentlen += r;
+    for (int i = 0; i <= sock->retries && sentlen < datalen; i++) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(sock->fd, &wfds);
+        struct timeval timeout = { .tv_sec = 0, .tv_usec = SOCKET_POLL_US };
+        int r = LWIP_SELECT(sock->fd + 1, NULL, &wfds, NULL, &timeout);
+        if (r < 0) {
+            exception_from_errno(errno);
+        }
+        if (r > 0) {
+            MP_THREAD_GIL_EXIT();
+            r = LWIP_WRITE(sock->fd, data + sentlen, datalen - sentlen);
+            MP_THREAD_GIL_ENTER();
+            if (r < 0 && errno != EWOULDBLOCK) exception_from_errno(errno);
+            if (r > 0) sentlen += r;
+        }
         check_for_exceptions();
     }
     if (sentlen == 0) mp_raise_OSError(MP_ETIMEDOUT);
@@ -299,11 +312,12 @@ STATIC MP_DEFINE_CONST_FUN_OBJ_2(socket_sendall_obj, &socket_sendall);
 // XXX this can end up waiting a very long time if the content is dribbled in one character
 // at a time, as the timeout resets each time a recvfrom succeeds ... this is probably not
 // good behaviour.
-STATIC mp_uint_t _socket_read_data(mp_obj_t self_in, void *buf, size_t size, struct sockaddr *from, socklen_t *from_len, int *errcode) {
+STATIC mp_uint_t _socket_read_data(mp_obj_t self_in, void *buf, size_t size,
+    struct sockaddr *from, socklen_t *from_len, int *errcode) {
     socket_obj_t *sock = MP_OBJ_TO_PTR(self_in);
 
     // If the peer closed the connection then the lwIP socket API will only return "0" once
-    // from lwip_recvfrom_r and then block on subsequent calls.  To emulate POSIX behaviour,
+    // from lwip_recvfrom and then block on subsequent calls.  To emulate POSIX behaviour,
     // which continues to return "0" for each call on a closed socket, we set a flag when
     // the peer closed the socket.
     if (sock->peer_closed) {
@@ -311,18 +325,36 @@ STATIC mp_uint_t _socket_read_data(mp_obj_t self_in, void *buf, size_t size, str
     }
 
     // XXX Would be nicer to use RTC to handle timeouts
+    // F-0031: lwip_recvfrom on a BLOCKING socket can block far longer than
+    // SO_RCVTIMEO when the vendor stack wedges (observed overnight: tracker
+    // froze inside read_message, "r" without "R" in the UART trace). Gate
+    // each receive behind a bounded select() — call recvfrom only when the
+    // socket is actually readable, so it returns immediately. Bounded by
+    // retries × SOCKET_POLL_US, same as the send path (F-0026 fix).
     for (int i = 0; i <= sock->retries; ++i) {
-
-        MP_THREAD_GIL_EXIT();
-        int r = LWIP_RECVFROM(sock->fd, buf, size, 0, from, from_len);
-        MP_THREAD_GIL_ENTER();
-
-        if (r == 0) sock->peer_closed = true;
-        if (r >= 0) return r;
-        int errno = LWIP_ERRNO();
-        if (errno != EWOULDBLOCK) {
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(sock->fd, &rfds);
+        struct timeval timeout = { .tv_sec = 0, .tv_usec = SOCKET_POLL_US };
+        int r = LWIP_SELECT(sock->fd + 1, &rfds, NULL, NULL, &timeout);
+        if (r < 0) {
             *errcode = errno;
             return MP_STREAM_ERROR;
+        }
+        if (r > 0) {
+            MP_THREAD_GIL_EXIT();
+            r = LWIP_RECVFROM(sock->fd, buf, size, 0, from, from_len);
+            MP_THREAD_GIL_ENTER();
+            if (r == 0) {
+                sock->peer_closed = true;
+            }
+            if (r >= 0) {
+                return r;
+            }
+            if (errno != EWOULDBLOCK) {
+                *errcode = errno;
+                return MP_STREAM_ERROR;
+            }
         }
         check_for_exceptions();
     }
@@ -382,7 +414,6 @@ STATIC mp_obj_t socket_sendto(mp_obj_t self_in, mp_obj_t bytes, mp_obj_t address
         int ret = LWIP_SENDTO(self->fd, bufinfo.buf, bufinfo.len, 0, (struct sockaddr*)&to, sizeof(to));
         MP_THREAD_GIL_ENTER();
         if (ret > 0) return mp_obj_new_int_from_uint(ret);
-        int errno = LWIP_ERRNO();
         if (ret == -1 && errno != EWOULDBLOCK) {
             exception_from_errno(errno);
         }
@@ -423,7 +454,26 @@ STATIC mp_obj_t socket_setsockopt(size_t n_args, const mp_obj_t *args) {
     //     optname (int): option to set;
     //     value (int): value to set;
     // ========================================
-    mp_raise_NotImplementedError("Not implemented yet");
+    (void)n_args; // always 4
+    socket_obj_t *self = MP_OBJ_TO_PTR(args[0]);
+
+    int opt = mp_obj_get_int(args[2]);
+
+    switch (opt) {
+        // level: SOL_SOCKET
+        case SO_REUSEADDR: {
+            int val = mp_obj_get_int(args[3]);
+            int ret = LWIP_SETSOCKOPT(self->fd, SOL_SOCKET, opt, &val, sizeof(int));
+            if (ret != 0) {
+                exception_from_errno(errno);
+            }
+            break;
+        }
+
+        default:
+            mp_printf(&mp_plat_print, "Warning: lwip.setsockopt() option not implemented\n");
+    }
+
     return mp_const_none;
 }
 
@@ -435,7 +485,15 @@ STATIC mp_obj_t socket_settimeout(mp_obj_t self_in, mp_obj_t value) {
     // Args:
     //     timeout (int): timeout in seconds;
     // ========================================
-    mp_raise_NotImplementedError("Not implemented yet");
+    socket_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (value == mp_const_none) _socket_settimeout(self, UINT64_MAX);
+    else {
+        #if MICROPY_PY_BUILTINS_FLOAT
+        _socket_settimeout(self, mp_obj_get_float(value) * 1000L);
+        #else
+        _socket_settimeout(self, mp_obj_get_int(value) * 1000);
+        #endif
+    }
     return mp_const_none;
 }
 
@@ -447,7 +505,9 @@ STATIC mp_obj_t socket_setblocking(mp_obj_t self_in, mp_obj_t flag) {
     // Args:
     //     flag (bool): blocking or non-blocking mode;
     // ========================================
-    mp_raise_NotImplementedError("Not implemented yet");
+    socket_obj_t *self = MP_OBJ_TO_PTR(self_in);
+    if (mp_obj_is_true(flag)) _socket_settimeout(self, UINT64_MAX);
+    else _socket_settimeout(self, 0);
     return mp_const_none;
 }
 
@@ -483,7 +543,6 @@ STATIC mp_uint_t socket_stream_write(mp_obj_t self_in, const void *buf, mp_uint_
         int r = LWIP_WRITE(sock->fd, buf, size);
         MP_THREAD_GIL_ENTER();
         if (r > 0) return r;
-        int errno = LWIP_ERRNO();
         if (r < 0 && errno != EWOULDBLOCK) { *errcode = errno; return MP_STREAM_ERROR; }
         check_for_exceptions();
     }
@@ -520,7 +579,7 @@ STATIC mp_uint_t socket_stream_ioctl(mp_obj_t self_in, mp_uint_t request, uintpt
         if (socket->fd >= 0) {
             int ret = LWIP_CLOSE(socket->fd);
             if (ret != 0) {
-                *errcode = LWIP_ERRNO();
+                *errcode = errno;
                 return MP_STREAM_ERROR;
             }
             socket->fd = -1;
@@ -608,9 +667,9 @@ STATIC mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
     static const mp_arg_t allowed_args[] = {
         { MP_QSTR_host, MP_ARG_REQUIRED | MP_ARG_OBJ, {.u_obj = MP_OBJ_NULL} },
         { MP_QSTR_port, MP_ARG_REQUIRED | MP_ARG_INT, {.u_int = 0} },
-        { MP_QSTR_af, MP_ARG_INT, {.u_int = AF_INET} },
-        { MP_QSTR_type, MP_ARG_INT, {.u_int = SOCK_STREAM} },
-        { MP_QSTR_proto, MP_ARG_INT, {.u_int = IPPROTO_TCP} },
+        { MP_QSTR_af, MP_ARG_INT, {.u_int = 0} },
+        { MP_QSTR_type, MP_ARG_INT, {.u_int = 0} },
+        { MP_QSTR_proto, MP_ARG_INT, {.u_int = 0} },
         { MP_QSTR_flag, MP_ARG_INT, {.u_int = 0} },
     };
 
@@ -622,11 +681,14 @@ STATIC mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
 
     int af;
     switch (args[ARG_af].u_int) {
+        case 0:
+            af = AF_INET;
+            break;
         case AF_INET:
             af = AF_INET;
             break;
         case AF_INET6:
-            mp_raise_ValueError("argument #3: af=AF_INET6 is not implemented");
+            mp_raise_ValueError("TODO argument #3: af=AF_INET6 is not implemented");
             break;
         default:
             mp_raise_ValueError("argument #3: 'af' should be one of AF_INET, AF_INET6");
@@ -635,6 +697,9 @@ STATIC mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
 
     int type;
     switch (args[ARG_type].u_int) {
+        case 0:
+            type = SOCK_STREAM;
+            break;
         case SOCK_STREAM:
             type = SOCK_STREAM;
             break;
@@ -648,6 +713,9 @@ STATIC mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
 
     int proto;
     switch (args[ARG_proto].u_int) {
+        case 0:
+            proto = IPPROTO_TCP;
+            break;
         case IPPROTO_TCP:
             proto = IPPROTO_TCP;
             break;
@@ -659,11 +727,12 @@ STATIC mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
             return mp_const_none;
     }
 
-    int flag = args[ARG_flag].u_int;
+    mp_int_t flag = args[ARG_flag].u_int;
+    (void) flag;
+    // TODO: process flags
 
     struct sockaddr_in res;
     if (_socket_getaddrinfo2(host, port, &res) < 0) {
-        int errno = LWIP_ERRNO();
         exception_from_errno(errno);
     }
 
@@ -686,7 +755,8 @@ STATIC mp_obj_t getaddrinfo(size_t n_args, const mp_obj_t *pos_args, mp_map_t *k
     };
     addrinfo_objs[4] = mp_obj_new_tuple(2, inaddr_objs);
 
-    return mp_obj_new_tuple(5, addrinfo_objs);
+    mp_obj_t tuple = mp_obj_new_tuple(5, addrinfo_objs);
+    return mp_obj_new_list(1, &tuple);
 }
 
 STATIC MP_DEFINE_CONST_FUN_OBJ_KW(getaddrinfo_obj, 2, getaddrinfo);

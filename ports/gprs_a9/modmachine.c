@@ -27,6 +27,7 @@
  */
 
 #include "modmachine.h"
+#include "extmod/machine_spi.h"
 
 #include "mpconfigport.h"
 #include "stdint.h"
@@ -37,6 +38,64 @@
 #include "api_event.h"
 #include "api_hal_pm.h"
 #include "api_hal_watchdog.h"
+#include "api_os.h"
+
+// Feed the hardware watchdog from the SDK main task (independent of the
+// MicroPython VM task), but ONLY while the MP main loop keeps refreshing
+// its liveness mark (machine.watchdog_liveness()). This way:
+//  - a MicroPython task blocked/stuck in a long C call (< grace window)
+//    does not kill the board — the feeder keeps it alive;
+//  - a truly hung main loop (no liveness updates — including any infinite
+//    loop that never reaches the tracker's work cycles) stops the feeding
+//    and the hardware watchdog resets the board, as before.
+// The callback never touches MicroPython state: only plain volatiles and
+// the CSDK WatchDog/Timer calls. mainTaskHandle is created before the MP
+// task and its event loop keeps running regardless of the VM task.
+#define WD_FEEDER_PERIOD_MS   (10000)
+#define WD_FEEDER_GRACE_TICKS (10)  // tolerate ~100 s of no-progress (worst legit C call ~75 s)
+
+extern HANDLE mainTaskHandle;
+
+static volatile uint32_t wd_live_mark = 0;  // updated from the MP task
+static uint32_t wd_live_seen = 0;           // last value the feeder has seen
+static uint32_t wd_live_stale = 0;          // consecutive checks without progress
+static bool wd_feeder_started = false;
+
+static void wd_feeder_cb(void *param) {
+    (void)param;
+    uint32_t mark = wd_live_mark;
+    if (mark != wd_live_seen) {
+        // the MP loop made progress since the last check
+        wd_live_seen = mark;
+        wd_live_stale = 0;
+    } else if (wd_live_stale < WD_FEEDER_GRACE_TICKS) {
+        wd_live_stale++;
+    }
+    if (wd_live_stale <= WD_FEEDER_GRACE_TICKS) {
+        WatchDog_KeepAlive();
+    }
+    // one-shot timer: re-arm (pattern from the vendor timer_soft demo)
+    OS_StartCallbackTimer(mainTaskHandle, WD_FEEDER_PERIOD_MS, wd_feeder_cb, NULL);
+}
+
+STATIC mp_obj_t modmachine_watchdog_liveness(void) {
+    // Called from the MP main loop on every iteration/work cycle.
+    wd_live_mark++;
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_0(modmachine_watchdog_liveness_obj, &modmachine_watchdog_liveness);
+#include "api_hal_adc.h"
+
+STATIC mp_obj_t modmachine_watchdog_off(void);
+STATIC mp_obj_t power_key_callback = mp_const_none;
+
+void modmachine_init0(void) {
+    PM_SetSysMinFreq(PM_SYS_FREQ_312M);
+    modmachine_watchdog_off();
+    modmachine_pin_init0();
+    modmachine_uart_init0();
+    power_key_callback = mp_const_none;
+}
 
 // ------
 // Notify
@@ -46,6 +105,18 @@ Power_On_Cause_t powerOnCause = POWER_ON_CAUSE_MAX;
 
 void modmachine_notify_power_on(API_Event_t* event) {
     powerOnCause = event->param1;
+}
+
+void modmachine_notify_power_key_down(API_Event_t* event) {
+    if (power_key_callback && power_key_callback != mp_const_none) {
+        mp_sched_schedule(power_key_callback, mp_obj_new_bool(1));
+    }
+}
+ 
+void modmachine_notify_power_key_up(API_Event_t* event) {
+    if (power_key_callback && power_key_callback != mp_const_none) {
+        mp_sched_schedule(power_key_callback, mp_obj_new_bool(0));
+    }
 }
 
 // -------
@@ -62,16 +133,41 @@ STATIC mp_obj_t modmachine_reset(void) {
 
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(modmachine_reset_obj, modmachine_reset);
 
-STATIC mp_obj_t modmachine_idle(void) {
+STATIC mp_obj_t modmachine_set_idle(mp_obj_t flag) {
     // ========================================
-    // Puts the module into low-power mode.
+    // Puts the module into low-power mode by
+    // tuning down frequencies and powering
+    // down certain peripherials.
     // The execution continues.
+    // Args:
+    //     flag (bool): if True, triggers low-
+    //     power mode. If False, switches low-
+    //     power mode off.
     // ========================================
-    PM_SleepMode(true);
+    PM_SleepMode(mp_obj_get_int(flag));
     return mp_const_none;
 }
 
-STATIC MP_DEFINE_CONST_FUN_OBJ_0(modmachine_idle_obj, modmachine_idle);
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(modmachine_set_idle_obj, modmachine_set_idle);
+
+STATIC mp_obj_t modmachine_set_min_freq(mp_obj_t freq) {
+    // ========================================
+    // Sets the minimal CPU frequency.
+    // Args:
+    //     freq (int): a constant specifying
+    //     the frequency.
+    // ========================================
+    int i = mp_obj_get_int(freq);
+    if (i != PM_SYS_FREQ_32K && i != PM_SYS_FREQ_13M && i != PM_SYS_FREQ_26M && i != PM_SYS_FREQ_39M &&
+            i != PM_SYS_FREQ_52M && i != PM_SYS_FREQ_78M && i != PM_SYS_FREQ_89M && i != PM_SYS_FREQ_104M &&
+            i != PM_SYS_FREQ_113M && i != PM_SYS_FREQ_125M && i != PM_SYS_FREQ_139M && i != PM_SYS_FREQ_156M &&
+            i != PM_SYS_FREQ_178M && i != PM_SYS_FREQ_208M && i != PM_SYS_FREQ_250M && i != PM_SYS_FREQ_312M)
+        mp_raise_ValueError("Unknown frequency");
+    PM_SetSysMinFreq(i);
+    return mp_const_none;
+}
+
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(modmachine_set_min_freq_obj, modmachine_set_min_freq);
 
 STATIC mp_obj_t modmachine_power_on_cause(void) {
     // ========================================
@@ -142,6 +238,12 @@ STATIC mp_obj_t modmachine_watchdog_on(mp_obj_t timeout) {
     //     timeout (int): timeout in seconds.
     // ========================================
     WatchDog_Open(WATCHDOG_SECOND_TO_TICK(mp_obj_get_int(timeout)));
+    // start the independent feeder (idempotent); from now on both the MP
+    // task and the feeder must agree that the system is alive
+    if (!wd_feeder_started && mainTaskHandle != NULL) {
+        wd_feeder_started = true;
+        OS_StartCallbackTimer(mainTaskHandle, WD_FEEDER_PERIOD_MS, wd_feeder_cb, NULL);
+    }
     return mp_const_none;
 }
 
@@ -167,17 +269,38 @@ STATIC mp_obj_t modmachine_watchdog_reset(void) {
 
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(modmachine_watchdog_reset_obj, modmachine_watchdog_reset);
 
+STATIC mp_obj_t modmachine_on_power_key(mp_obj_t callable) {
+    // ========================================
+    // Sets a callback on power key press.
+    // Args:
+    //     callback (Callable): a callback to
+    //     execute on power key press.
+    // ========================================
+    power_key_callback = callable;
+    return mp_const_none;
+}
+STATIC MP_DEFINE_CONST_FUN_OBJ_1(modmachine_on_power_key_obj, modmachine_on_power_key);
+
 STATIC const mp_rom_map_elem_t machine_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_umachine) },
     { MP_ROM_QSTR(MP_QSTR_Pin), MP_ROM_PTR(&machine_pin_type) },
+    { MP_ROM_QSTR(MP_QSTR_ADC), MP_ROM_PTR(&machine_adc_type) },
+    { MP_ROM_QSTR(MP_QSTR_UART), MP_ROM_PTR(&pyb_uart_type) },
+    { MP_ROM_QSTR(MP_QSTR_RTC), MP_ROM_PTR(&pyb_rtc_type) },
     { MP_OBJ_NEW_QSTR(MP_QSTR_reset), (mp_obj_t)&modmachine_reset_obj },
-    { MP_OBJ_NEW_QSTR(MP_QSTR_idle), (mp_obj_t)&modmachine_idle_obj },
+    { MP_OBJ_NEW_QSTR(MP_QSTR_set_idle), (mp_obj_t)&modmachine_set_idle_obj },
+    { MP_OBJ_NEW_QSTR(MP_QSTR_set_min_freq), (mp_obj_t)&modmachine_set_min_freq_obj },
     { MP_OBJ_NEW_QSTR(MP_QSTR_power_on_cause), (mp_obj_t)&modmachine_power_on_cause_obj },
+    { MP_OBJ_NEW_QSTR(MP_QSTR_on_power_key), (mp_obj_t)&modmachine_on_power_key_obj },
     { MP_OBJ_NEW_QSTR(MP_QSTR_off), (mp_obj_t)&modmachine_off_obj },
     { MP_OBJ_NEW_QSTR(MP_QSTR_get_input_voltage), (mp_obj_t)&modmachine_get_input_voltage_obj },
     { MP_OBJ_NEW_QSTR(MP_QSTR_watchdog_on), (mp_obj_t)&modmachine_watchdog_on_obj },
     { MP_OBJ_NEW_QSTR(MP_QSTR_watchdog_off), (mp_obj_t)&modmachine_watchdog_off_obj },
     { MP_OBJ_NEW_QSTR(MP_QSTR_watchdog_reset), (mp_obj_t)&modmachine_watchdog_reset_obj },
+    { MP_OBJ_NEW_QSTR(MP_QSTR_watchdog_liveness), (mp_obj_t)&modmachine_watchdog_liveness_obj },
+    #if MICROPY_PY_MACHINE_SPI
+    { MP_ROM_QSTR(MP_QSTR_SPI), MP_ROM_PTR(&mp_machine_soft_spi_type) },
+    #endif
 
     // Reset reasons
     { MP_ROM_QSTR(MP_QSTR_POWER_ON_CAUSE_KEY),       MP_ROM_INT(POWER_ON_CAUSE_KEY) },
@@ -186,6 +309,34 @@ STATIC const mp_rom_map_elem_t machine_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_POWER_ON_CAUSE_EXCEPTION), MP_ROM_INT(POWER_ON_CAUSE_EXCEPTION) },
     { MP_ROM_QSTR(MP_QSTR_POWER_ON_CAUSE_RESET),     MP_ROM_INT(POWER_ON_CAUSE_RESET) },
     { MP_ROM_QSTR(MP_QSTR_POWER_ON_CAUSE_MAX),       MP_ROM_INT(POWER_ON_CAUSE_MAX) },
+
+    // Frequencies
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_32K),          MP_ROM_INT(PM_SYS_FREQ_32K) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_13M),          MP_ROM_INT(PM_SYS_FREQ_13M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_26M),          MP_ROM_INT(PM_SYS_FREQ_26M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_39M),          MP_ROM_INT(PM_SYS_FREQ_39M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_52M),          MP_ROM_INT(PM_SYS_FREQ_52M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_78M),          MP_ROM_INT(PM_SYS_FREQ_78M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_89M),          MP_ROM_INT(PM_SYS_FREQ_89M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_104M),         MP_ROM_INT(PM_SYS_FREQ_104M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_113M),         MP_ROM_INT(PM_SYS_FREQ_113M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_125M),         MP_ROM_INT(PM_SYS_FREQ_125M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_139M),         MP_ROM_INT(PM_SYS_FREQ_139M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_156M),         MP_ROM_INT(PM_SYS_FREQ_156M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_178M),         MP_ROM_INT(PM_SYS_FREQ_178M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_208M),         MP_ROM_INT(PM_SYS_FREQ_208M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_250M),         MP_ROM_INT(PM_SYS_FREQ_250M) },
+    { MP_ROM_QSTR(MP_QSTR_PM_SYS_FREQ_312M),         MP_ROM_INT(PM_SYS_FREQ_312M) },
+
+    // ADC poll period
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_122US),  MP_ROM_INT(ADC_SAMPLE_PERIOD_122US) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_1MS),    MP_ROM_INT(ADC_SAMPLE_PERIOD_1MS) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_10MS),   MP_ROM_INT(ADC_SAMPLE_PERIOD_10MS) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_100MS),  MP_ROM_INT(ADC_SAMPLE_PERIOD_100MS) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_250MS),  MP_ROM_INT(ADC_SAMPLE_PERIOD_250MS) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_500MS),  MP_ROM_INT(ADC_SAMPLE_PERIOD_500MS) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_1S),     MP_ROM_INT(ADC_SAMPLE_PERIOD_1S) },
+    { MP_ROM_QSTR(MP_QSTR_ADC_SAMPLE_PERIOD_2S),     MP_ROM_INT(ADC_SAMPLE_PERIOD_2S) },
 };
 
 STATIC MP_DEFINE_CONST_DICT(machine_module_globals, machine_module_globals_table);
