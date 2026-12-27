@@ -7,6 +7,7 @@
  *
  * Copyright (c) 2015 Josef Gajdusek
  * Copyright (c) 2016 Damien P. George
+ * Copyright (c) 2019 pulkin
  *
  * Permission is hereby granted, free of charge, to any person obtaining a copy
  * of this software and associated documentation files (the "Software"), to deal
@@ -28,6 +29,8 @@
  */
 
 #include "moduos.h"
+#include "modmachine.h"
+#include "ram_pointers.h"
 
 #include <string.h>
 
@@ -42,8 +45,67 @@
 
 #include "rng.h"
 #include "api_fs.h"
+#include "api_hal_spi.h"
+
+#define PATH_IS_FILE 1
+#define PATH_IS_DIR 2
 
 extern const mp_obj_type_t mp_fat_vfs_type;
+
+int maybe_raise_FSError(int x) {
+    if (x < 0) mp_raise_OSError(errno);
+    return x;
+}
+
+char path_exists(const char* path) {
+    Dir_t* folder = NULL;
+    if ((folder = API_FS_OpenDir(path))) {
+        API_FS_CloseDir(folder);
+        return PATH_IS_DIR;
+    }
+    int32_t fd;
+    if ((fd = API_FS_Open(path, FS_O_RDONLY, 0)) >= 0) {
+        API_FS_Close(fd);
+        return PATH_IS_FILE;
+    }
+    return 0;
+}
+
+void ensure_not_a_directory(const char* path) {
+    if (path_exists(path) & PATH_IS_DIR)
+        mp_raise_OSError(MP_EISDIR);
+}
+
+void ensure_not_a_file(const char* path) {
+    if (path_exists(path) & PATH_IS_FILE)
+        mp_raise_OSError(MP_EEXIST);
+}
+
+void ensure_is_dir(const char* path) {
+    int x = path_exists(path);
+    if (!x)
+        mp_raise_OSError(MP_ENOENT);
+    if (!(x & PATH_IS_DIR))
+        mp_raise_OSError(MP_ENOTDIR);
+}
+
+void ensure_is_file(const char* path) {
+    int x = path_exists(path);
+    if (!x)
+        mp_raise_OSError(MP_ENOENT);
+    if (!(x & PATH_IS_FILE))
+        mp_raise_OSError(MP_EISDIR);
+}
+
+void ensure_not_exists(const char* path) {
+    if (path_exists(path))
+        mp_raise_OSError(MP_EEXIST);
+}
+
+void ensure_exists(const char* path) {
+    if (!path_exists(path))
+        mp_raise_OSError(MP_ENOENT);
+}
 
 void moduos_init0() {
     API_FS_ChangeDir("/");
@@ -71,11 +133,20 @@ STATIC MP_DEFINE_ATTRTUPLE(
 );
 
 STATIC mp_obj_t os_uname(void) {
+    // ========================================
+    // Platform information.
+    // ========================================
     return (mp_obj_t)&os_uname_info_obj;
 }
+
 STATIC MP_DEFINE_CONST_FUN_OBJ_0(os_uname_obj, os_uname);
 
 STATIC mp_obj_t os_urandom(mp_obj_t num) {
+    // ========================================
+    // Random bytes.
+    // Args:
+    //     num (int): the number of bytes to generate;
+    // ========================================
     mp_int_t n = mp_obj_get_int(num);
     vstr_t vstr;
     vstr_init_len(&vstr, n);
@@ -89,190 +160,287 @@ STATIC mp_obj_t os_urandom(mp_obj_t num) {
     }
     return mp_obj_new_str_from_vstr(&mp_type_bytes, &vstr);
 }
+
 STATIC MP_DEFINE_CONST_FUN_OBJ_1(os_urandom_obj, os_urandom);
 
-//////////////// fs ////////////////////////////////////////////////////
+// -------------
+// Native FS API
+// -------------
 
-#if !MICROPY_VFS
+typedef struct _native_vfs_ilistdir_it_t {
+    mp_obj_base_t base;
+    mp_fun_1_t iternext;
+    Dir_t* folder;
+} native_vfs_ilistdir_it_t;
 
-
-
-mp_obj_t mp_vfs_listdir(size_t n_args, const mp_obj_t *args) {
-    mp_obj_t dir_list = mp_obj_new_list(0, NULL);
-    char* tmp = (char*)malloc(200);
-    if(!tmp)
-        mp_raise_OSError(MP_ENOMEM);
-    memset(tmp,0,200);
-    uint32_t ret =API_FS_GetCurDir(200,tmp);
-    if(ret != 0)
-    {
-        free(tmp);
-        mp_raise_OSError(MP_EIO);
-    }
-    char* dirToList = "/";
-    if(n_args != 0 )
-        dirToList = (char*)mp_obj_str_get_str(args[0]);
-    else
-    {
-        dirToList = tmp;
-    }
-    Dir_t* dir = API_FS_OpenDir((const char*)dirToList);
-    Dirent_t* dirent = NULL;
-    while( (dirent = API_FS_ReadDir(dir)) )
-    {
-        // Trace(1,"dir name:%s",dirent->d_name);
-        mp_obj_t dirStr = mp_obj_new_str(dirent->d_name,strlen(dirent->d_name));
-        mp_obj_list_append(dir_list, dirStr);
-    }
-    API_FS_CloseDir(dir);
-    API_FS_OpenDir(tmp);
-    free(tmp);
-    return dir_list;
-}
-MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mp_vfs_listdir_obj, 0, 1, mp_vfs_listdir);
-
-
-mp_obj_t mp_vfs_mkdir(mp_obj_t path_in) {
-    const char* path = mp_obj_str_get_str(path_in);
-    if(strcmp(path,"/")==0 || strcmp(path,"/t")==0)
-    {
-        mp_raise_OSError(MP_EEXIST);
-    }
-    int32_t ret = API_FS_Mkdir(path,0);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
+mp_obj_t moduos_internal_flash_mount(mp_obj_t arg1, mp_obj_t arg2) {
+    // ========================================
+    // Mounts the filesystem.
+    // ========================================
+    (void) arg1;
+    (void) arg2;
     return mp_const_none;
 }
-MP_DEFINE_CONST_FUN_OBJ_1(mp_vfs_mkdir_obj, mp_vfs_mkdir);
 
-mp_obj_t mp_vfs_remove(mp_obj_t path_in) {
-    const char* path = mp_obj_str_get_str(path_in);
-    if(strcmp(path,"/")==0 || strcmp(path,"/t")==0)
-    {
-        mp_raise_OSError(MP_EINVAL);
-    }
-    int32_t ret = API_FS_Delete(path);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
+MP_DEFINE_CONST_FUN_OBJ_2(moduos_internal_flash_mount_obj, moduos_internal_flash_mount);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_mount_static_class_obj, &moduos_internal_flash_mount_obj);
+
+mp_obj_t moduos_internal_flash_umount() {
+    // ========================================
+    // Unmounts the filesystem.
+    // ========================================
     return mp_const_none;
 }
-MP_DEFINE_CONST_FUN_OBJ_1(mp_vfs_remove_obj, mp_vfs_remove);
 
-mp_obj_t mp_vfs_rename(mp_obj_t old_path_in, mp_obj_t new_path_in) {
+MP_DEFINE_CONST_FUN_OBJ_0(moduos_internal_flash_umount_obj, moduos_internal_flash_umount);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_umount_static_class_obj, &moduos_internal_flash_umount_obj);
+
+STATIC mp_obj_t internal_flash_ilistdir_it_iternext(mp_obj_t self_in) {
+    // ========================================
+    // next(ilistdir)
+    // ========================================
+    native_vfs_ilistdir_it_t *self = MP_OBJ_TO_PTR(self_in);
+    if (self->folder == NULL)
+        // stopped iterating already
+        return MP_OBJ_STOP_ITERATION;
+
+    const Dirent_t* entry = NULL;
+    while ((entry = API_FS_ReadDir(self->folder))) {
+        // output the entry
+        mp_obj_t tuple[3] = {
+            mp_obj_new_str(entry->d_name, strlen(entry->d_name)),
+            mp_obj_new_int(entry->d_type << 12),
+            mp_obj_new_int(entry->d_ino),
+        };
+        return mp_obj_new_tuple(sizeof(tuple) / sizeof(mp_obj_t), tuple);
+    }
+
+    // finallize the iterator
+    maybe_raise_FSError(API_FS_CloseDir(self->folder));
+    self->folder = NULL;
+    return MP_OBJ_STOP_ITERATION;
+}
+
+mp_obj_t moduos_internal_flash_ilistdir(mp_obj_t path_in) {
+    // ========================================
+    // Iterates a folder.
+    // Args:
+    //     name (str): folder to list;
+    // ========================================
+    const char* path = mp_obj_str_get_str(path_in);
+    if (strlen(path) == 0)
+        path = ".";
+    ensure_is_dir(path);
+    Dir_t* dir = API_FS_OpenDir(path);
+    native_vfs_ilistdir_it_t *iter = m_new_obj(native_vfs_ilistdir_it_t);
+    iter->base.type = &mp_type_polymorph_iter;
+    iter->iternext = internal_flash_ilistdir_it_iternext;
+    iter->folder = dir;
+    return MP_OBJ_FROM_PTR(iter);
+}
+
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_ilistdir_obj, moduos_internal_flash_ilistdir);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_ilistdir_static_class_obj, &moduos_internal_flash_ilistdir_obj);
+
+mp_obj_t moduos_internal_flash_mkdir(mp_obj_t path_in) {
+    // ========================================
+    // Creates a folder.
+    // Args:
+    //     name (str): folder to create;
+    // ========================================
+    const char* path = mp_obj_str_get_str(path_in);
+    ensure_not_exists(path);
+    maybe_raise_FSError(API_FS_Mkdir(path, 0));
+    return mp_const_none;
+}
+
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_mkdir_obj, moduos_internal_flash_mkdir);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_mkdir_static_class_obj, &moduos_internal_flash_mkdir_obj);
+
+mp_obj_t moduos_internal_flash_remove(mp_obj_t path_in) {
+    // ========================================
+    // Removes a file.
+    // Args:
+    //     name (str): file to remove;
+    // ========================================
+    const char* path = mp_obj_str_get_str(path_in);
+    ensure_is_file(path);
+    maybe_raise_FSError(API_FS_Delete(path));
+    return mp_const_none;
+}
+
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_remove_obj, moduos_internal_flash_remove);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_remove_static_class_obj, &moduos_internal_flash_remove_obj);
+
+mp_obj_t moduos_internal_flash_rename(mp_obj_t old_path_in, mp_obj_t new_path_in) {
+    // ========================================
+    // Renames a file.
+    // Args:
+    //     name (str): file to rename;
+    //     new (str): the new name;
+    // ========================================
     const char* path_old = mp_obj_str_get_str(old_path_in);
     const char* path_new = mp_obj_str_get_str(new_path_in);
-    int32_t ret = API_FS_Rename(path_old,path_new);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
+    ensure_exists(path_old);
+    maybe_raise_FSError(API_FS_Rename(path_old, path_new));
     return mp_const_none;
 }
-MP_DEFINE_CONST_FUN_OBJ_2(mp_vfs_rename_obj, mp_vfs_rename);
 
-mp_obj_t mp_vfs_rmdir(mp_obj_t path_in) {
+MP_DEFINE_CONST_FUN_OBJ_2(moduos_internal_flash_rename_obj, moduos_internal_flash_rename);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_rename_static_class_obj, &moduos_internal_flash_rename_obj);
+
+mp_obj_t moduos_internal_flash_rmdir(mp_obj_t path_in) {
+    // ========================================
+    // Removes a folder.
+    // Args:
+    //     name (str): folder to remove;
+    // ========================================
     const char* path = mp_obj_str_get_str(path_in);
-    if(strcmp(path,"/")==0 || strcmp(path,"/t")==0)
-    {
-        mp_raise_OSError(MP_EINVAL);
-    }
-    char* path0 = (char*)malloc(160);
-    memset(path0,0,160);
-    API_FS_RealPath(path,path0);
-    int32_t ret = API_FS_Rmdir(path0);
-    free(path0);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
+    ensure_is_dir(path);
+    maybe_raise_FSError(API_FS_Rmdir(path));
     return mp_const_none;
 }
-MP_DEFINE_CONST_FUN_OBJ_1(mp_vfs_rmdir_obj, mp_vfs_rmdir);
 
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_rmdir_obj, moduos_internal_flash_rmdir);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_rmdir_static_class_obj, &moduos_internal_flash_rmdir_obj);
 
-mp_obj_t mp_vfs_chdir(mp_obj_t path_in) {
+mp_obj_t moduos_internal_flash_chdir(mp_obj_t path_in) {
+    // ========================================
+    // Changes a folder.
+    // Args:
+    //     name (str): folder to change to;
+    // ========================================
     const char* path = mp_obj_str_get_str(path_in);
-    Dir_t* dir = API_FS_OpenDir(path);
-    if(dir == NULL)
-    {
-        mp_raise_OSError(MP_EIO);
-    }
-    API_FS_CloseDir(dir);
-    int32_t ret = API_FS_ChangeDir(path);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
+    ensure_is_dir(path);
+    maybe_raise_FSError(API_FS_ChangeDir(path));
     return mp_const_none;
 }
-MP_DEFINE_CONST_FUN_OBJ_1(mp_vfs_chdir_obj, mp_vfs_chdir);
 
-mp_obj_t mp_vfs_getcwd(void) {
-    char* tmp = (char*)malloc(200);
-    if(!tmp)
-        mp_raise_OSError(MP_ENOMEM);
-    memset(tmp,0,200);
-    uint32_t ret =API_FS_GetCurDir(200,tmp);
-    if(ret != 0)
-    {
-        free(tmp);
-        mp_raise_OSError(MP_EIO);
-    }
-    mp_obj_t retVal = mp_obj_new_str(tmp,strlen(tmp));
-    free(tmp);
-    return retVal;
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_chdir_obj, moduos_internal_flash_chdir);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_chdir_static_class_obj, &moduos_internal_flash_chdir_obj);
+
+mp_obj_t moduos_internal_flash_getcwd(void) {
+    // ========================================
+    // Retrieves current folder.
+    // ========================================
+    char dir[256];
+    maybe_raise_FSError(API_FS_GetCurDir(sizeof(dir), dir));
+    return mp_obj_new_str(dir, strlen(dir));
 }
-MP_DEFINE_CONST_FUN_OBJ_0(mp_vfs_getcwd_obj, mp_vfs_getcwd);
 
-mp_obj_t mp_vfs_stat(mp_obj_t path_in) {
+MP_DEFINE_CONST_FUN_OBJ_0(moduos_internal_flash_getcwd_obj, moduos_internal_flash_getcwd);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_getcwd_static_class_obj, &moduos_internal_flash_getcwd_obj);
+
+mp_obj_t moduos_internal_flash_stat(mp_obj_t path_in) {
+    // ========================================
+    // Stats the file system.
+    // ========================================
+    const char* path = mp_obj_str_get_str(path_in);
+    // check if folder
+    int32_t size = 0;
+    Dir_t* folder = NULL;
+    mp_int_t mode = 0;
+    int32_t fd = NULL;
+
+    if ((folder = API_FS_OpenDir(path))) {
+        API_FS_CloseDir(folder);
+        mode = MP_S_IFDIR;
+
+    } else if ((fd = API_FS_Open(path, FS_O_RDONLY, 0)) >= 0) {
+        API_FS_Close(fd);
+        size = API_FS_GetFileSize(fd);
+        mode = MP_S_IFREG;
+
+    } else
+        mp_raise_OSError(MP_ENOENT);
+
+    mp_obj_t tuple[10] = {
+        MP_OBJ_NEW_SMALL_INT(mode),
+        MP_OBJ_NEW_SMALL_INT(0),
+        MP_OBJ_NEW_SMALL_INT(0),
+        MP_OBJ_NEW_SMALL_INT(0),
+        MP_OBJ_NEW_SMALL_INT(0),
+        MP_OBJ_NEW_SMALL_INT(0),
+        mp_obj_new_int(size),
+        MP_OBJ_NEW_SMALL_INT(0x2821),
+        MP_OBJ_NEW_SMALL_INT(0x2821),
+        MP_OBJ_NEW_SMALL_INT(0x2821),
+    };
+    return mp_obj_new_tuple(10, tuple);
+}
+
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_stat_obj, moduos_internal_flash_stat);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_stat_static_class_obj, &moduos_internal_flash_stat_obj);
+
+mp_obj_t moduos_internal_flash_statvfs(mp_obj_t path_in) {
+    // ========================================
+    // Stats the file system.
+    // ========================================
     const char* path = mp_obj_str_get_str(path_in);
     API_FS_INFO info;
-    int32_t ret = API_FS_GetFSInfo(path,&info);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
+    maybe_raise_FSError(API_FS_GetFSInfo(path, &info));
     mp_obj_t tuple[2] = {
         mp_obj_new_int(info.totalSize),
         mp_obj_new_int(info.usedSize),
     };
     return mp_obj_new_tuple(2, tuple);
 }
-MP_DEFINE_CONST_FUN_OBJ_1(mp_vfs_stat_obj, mp_vfs_stat);
 
-mp_obj_t mp_vfs_statvfs(mp_obj_t path_in) {
-    const char* path = mp_obj_str_get_str(path_in);
-    API_FS_INFO info;
-    int32_t ret = API_FS_GetFSInfo(path,&info);
-    if(ret != 0)
-        mp_raise_OSError(MP_EIO);
-    mp_obj_t tuple[2] = {
-        mp_obj_new_int(info.totalSize),
-        mp_obj_new_int(info.usedSize),
-    };
-    return mp_obj_new_tuple(2, tuple);
-}
-MP_DEFINE_CONST_FUN_OBJ_1(mp_vfs_statvfs_obj, mp_vfs_statvfs);
+MP_DEFINE_CONST_FUN_OBJ_1(moduos_internal_flash_statvfs_obj, moduos_internal_flash_statvfs);
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_statvfs_static_class_obj, &moduos_internal_flash_statvfs_obj);
 
-#endif //#if !MICROPY_VFS
-///////////////////////////////////////////////////////////////////
+MP_DEFINE_CONST_STATICMETHOD_OBJ(moduos_internal_flash_open_static_class_obj, &internal_flash_open_obj);
 
-#if MICROPY_PY_OS_DUPTERM
-STATIC mp_obj_t os_dupterm_notify(mp_obj_t obj_in) {
-    (void)obj_in;
-    for (;;) {
-        int c = mp_uos_dupterm_rx_chr();
-        if (c < 0) {
-            break;
-        }
-        ringbuf_put(&stdin_ringbuf, c);
+STATIC const mp_rom_map_elem_t internal_flash_locals_dict_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_open), MP_ROM_PTR(&moduos_internal_flash_open_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_mount), MP_ROM_PTR(&moduos_internal_flash_mount_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_umount), MP_ROM_PTR(&moduos_internal_flash_umount_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_ilistdir), MP_ROM_PTR(&moduos_internal_flash_ilistdir_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&moduos_internal_flash_mkdir_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&moduos_internal_flash_remove_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_rename), MP_ROM_PTR(&moduos_internal_flash_rename_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_rmdir), MP_ROM_PTR(&moduos_internal_flash_rmdir_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_chdir), MP_ROM_PTR(&moduos_internal_flash_chdir_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_getcwd), MP_ROM_PTR(&moduos_internal_flash_getcwd_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_stat), MP_ROM_PTR(&moduos_internal_flash_stat_static_class_obj) },
+    { MP_ROM_QSTR(MP_QSTR_statvfs), MP_ROM_PTR(&moduos_internal_flash_statvfs_static_class_obj) },
+};
+
+STATIC MP_DEFINE_CONST_DICT(internal_flash_locals_dict, internal_flash_locals_dict_table);
+
+STATIC const mp_obj_type_t moduos_internal_flash_type = {
+    { &mp_type_type },
+    .name = MP_QSTR_internal_flash,
+    .locals_dict = (mp_obj_dict_t*)&internal_flash_locals_dict,
+};
+
+mp_obj_t os_dupterm(size_t n_args, const mp_obj_t *args) {
+    // ========================================
+    // Wraps dupterm to track attachment of
+    // built-in UART.
+    // ========================================
+    mp_obj_t prev_obj = mp_uos_dupterm_obj.fun.var(n_args, args);
+    if (mp_obj_get_type(args[0]) == &pyb_uart_type) {
+        pyb_uart_obj_t *uart = MP_OBJ_TO_PTR(args[0]);
+        ++uart_attached_to_dupterm[uart->uart_id];
     }
-    return mp_const_none;
+    if (mp_obj_get_type(prev_obj) == &pyb_uart_type) {
+        pyb_uart_obj_t *uart = MP_OBJ_TO_PTR(prev_obj);
+        --uart_attached_to_dupterm[uart->uart_id];
+    }
+    return prev_obj;
 }
-STATIC MP_DEFINE_CONST_FUN_OBJ_1(os_dupterm_notify_obj, os_dupterm_notify);
-#endif
+
+STATIC MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(os_dupterm_obj, 1, 2, os_dupterm);
 
 STATIC const mp_rom_map_elem_t os_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_uos) },
+
+    { MP_OBJ_NEW_QSTR(MP_QSTR_internal_flash), (mp_obj_t)MP_ROM_PTR(&moduos_internal_flash_type) },
+
     { MP_ROM_QSTR(MP_QSTR_uname), MP_ROM_PTR(&os_uname_obj) },
     { MP_ROM_QSTR(MP_QSTR_urandom), MP_ROM_PTR(&os_urandom_obj) },
-    #if MICROPY_PY_OS_DUPTERM
-    { MP_ROM_QSTR(MP_QSTR_dupterm), MP_ROM_PTR(&mp_uos_dupterm_obj) },
-    { MP_ROM_QSTR(MP_QSTR_dupterm_notify), MP_ROM_PTR(&os_dupterm_notify_obj) },
-    #endif
-    #if MICROPY_VFS
+    { MP_ROM_QSTR(MP_QSTR_dupterm), MP_ROM_PTR(&os_dupterm_obj) },
     { MP_ROM_QSTR(MP_QSTR_ilistdir), MP_ROM_PTR(&mp_vfs_ilistdir_obj) },
     { MP_ROM_QSTR(MP_QSTR_listdir), MP_ROM_PTR(&mp_vfs_listdir_obj) },
     { MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&mp_vfs_mkdir_obj) },
@@ -285,20 +453,7 @@ STATIC const mp_rom_map_elem_t os_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_statvfs), MP_ROM_PTR(&mp_vfs_statvfs_obj) },
     { MP_ROM_QSTR(MP_QSTR_mount), MP_ROM_PTR(&mp_vfs_mount_obj) },
     { MP_ROM_QSTR(MP_QSTR_umount), MP_ROM_PTR(&mp_vfs_umount_obj) },
-    #if MICROPY_VFS_FAT
     { MP_ROM_QSTR(MP_QSTR_VfsFat), MP_ROM_PTR(&mp_fat_vfs_type) },
-    #endif
-    #else
-    { MP_ROM_QSTR(MP_QSTR_listdir), MP_ROM_PTR(&mp_vfs_listdir_obj) },
-    { MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&mp_vfs_mkdir_obj) },
-    { MP_ROM_QSTR(MP_QSTR_rmdir), MP_ROM_PTR(&mp_vfs_rmdir_obj) },
-    { MP_ROM_QSTR(MP_QSTR_chdir), MP_ROM_PTR(&mp_vfs_chdir_obj) },
-    { MP_ROM_QSTR(MP_QSTR_getcwd), MP_ROM_PTR(&mp_vfs_getcwd_obj) },
-    { MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&mp_vfs_remove_obj) },
-    { MP_ROM_QSTR(MP_QSTR_rename), MP_ROM_PTR(&mp_vfs_rename_obj) },
-    { MP_ROM_QSTR(MP_QSTR_stat), MP_ROM_PTR(&mp_vfs_stat_obj) },
-    { MP_ROM_QSTR(MP_QSTR_statvfs), MP_ROM_PTR(&mp_vfs_statvfs_obj) },
-    #endif
 };
 
 STATIC MP_DEFINE_CONST_DICT(os_module_globals, os_module_globals_table);

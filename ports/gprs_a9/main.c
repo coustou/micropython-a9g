@@ -35,10 +35,10 @@
 #include "py/repl.h"
 #include "py/gc.h"
 #include "py/mperrno.h"
-#include "lib/utils/pyexec.h"
 #include "py/stackctrl.h"
 #include "py/mpstate.h"
 #include "py/mphal.h"
+#include "lib/utils/pyexec.h"
 
 #include "stdbool.h"
 #include "api_os.h"
@@ -68,7 +68,7 @@
 #define MICROPYTHON_HEAP_MAX_SIZE (1024 * 2048)
 #define MICROPYTHON_HEAP_MIN_SIZE (2048)
 
-STATIC char* heap;
+STATIC void* heap;
 
 HANDLE mainTaskHandle  = NULL;
 HANDLE microPyTaskHandle = NULL;
@@ -91,23 +91,24 @@ typedef struct
 extern mp_uint_t gc_helper_get_regs_and_sp(mp_uint_t*);
 
 #if MICROPY_ENABLE_COMPILER
-void do_str(const char *src, mp_parse_input_kind_t input_kind) {
+/*void do_str(const char *src, mp_parse_input_kind_t input_kind) {
+    mp_printf(&mp_plat_print, "do_str %s\n", src);
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         mp_lexer_t *lex = mp_lexer_new_from_str_len(MP_QSTR__lt_stdin_gt_, src, strlen(src), 0);
         qstr source_name = lex->source_name;
         mp_parse_tree_t parse_tree = mp_parse(lex, input_kind);
-        mp_obj_t module_fun = mp_compile(&parse_tree, source_name, MP_EMIT_OPT_NONE, true);
+        mp_obj_t module_fun = mp_compile(&parse_tree, source_name, true);
         mp_call_function_0(module_fun);
         nlr_pop();
     } else {
         // uncaught exception
         mp_obj_print_exception(&mp_plat_print, (mp_obj_t)nlr.ret_val);
     }
-}
+}*/
 #endif
 
-static char *stack_top;
+STATIC void *stack_top;
 
 void gc_collect(void) {
     //ESP8266-style
@@ -123,20 +124,20 @@ void NORETURN nlr_jump_fail(void *val) {
 }
 
 #if MICROPY_ENABLE_GC
-char* mp_allocate_heap(uint32_t* size) {
+void* mp_allocate_heap(uint32_t* size) {
     uint32_t h_size = MICROPYTHON_HEAP_MAX_SIZE;
-    uint8_t* heap = NULL;
-    while (!heap) {
+    void* ptr = NULL;
+    while (!ptr) {
         if (h_size < MICROPYTHON_HEAP_MIN_SIZE) {
             mp_fatal_error(MP_FATAL_REASON_HEAP_INIT, NULL);
         }
-        heap = OS_Malloc(h_size);
-        if (!heap) {
+        ptr = OS_Malloc(h_size);
+        if (!ptr) {
             h_size = h_size >> 1;
         }
     }
     size[0] = h_size;
-    return (char*)heap;
+    return ptr;
 }
 #endif
 
@@ -155,18 +156,16 @@ void MP_WEAK __assert_func(const char *file, int line, const char *func, const c
 */
 
 void MicroPyTask(void *pData) {
-    // The primary event-driven UART loop
 
     OS_Task_Info_t info;
     OS_GetTaskInfo(microPyTaskHandle, &info);
     MicroPy_Event_t* event;
     Buffer_Init(&fifoBuffer, fifoBufferData, sizeof(fifoBufferData));
-    UartInit();
 
 soft_reset:
     mp_stack_ctrl_init();
-    stack_top = info.stackTop + info.stackSize * 4;
-    mp_stack_set_top((void *)stack_top);
+    stack_top = (void*) info.stackTop + info.stackSize * 4;
+    mp_stack_set_top((void *) stack_top);
     mp_stack_set_limit(MICROPYTHON_TASK_STACK_SIZE * 4 - 1024);
 #if MICROPY_ENABLE_GC
     uint32_t heap_size;
@@ -176,31 +175,35 @@ soft_reset:
     mp_init();
     moduos_init0();
     modcellular_init0();
-
+    modgps_init0();
+    modmachine_init0();
+    mp_obj_list_init(mp_sys_path, 0);
+    mp_obj_list_append(mp_sys_path, MP_OBJ_NEW_QSTR(MP_QSTR_)); // current dir (or base dir of the script)
+    mp_obj_list_append(mp_sys_path, MP_OBJ_NEW_QSTR(MP_QSTR__slash_lib));
+    mp_obj_list_append(mp_sys_path, MP_OBJ_NEW_QSTR(MP_QSTR__slash_));
+    mp_obj_list_init(mp_sys_argv, 0);
     // Startup scripts
     pyexec_frozen_module("_boot.py");
-    int file_descriptor;
-    if ((file_descriptor = API_FS_Open("boot.py", FS_O_RDONLY, 0)) > 0) {
-        API_FS_Close(file_descriptor);
-        pyexec_file("boot.py");
+    pyexec_file_if_exists("boot.py");
+    if (pyexec_mode_kind == PYEXEC_MODE_FRIENDLY_REPL) {
+        pyexec_file_if_exists("main.py");
     }
-    if (pyexec_mode_kind == PYEXEC_MODE_FRIENDLY_REPL && (file_descriptor = API_FS_Open("main.py", FS_O_RDONLY, 0)) > 0) {
-        API_FS_Close(file_descriptor);
-        pyexec_file("main.py");
+    // Frozen GPS-tracker module: runs in addition to boot.py/main.py,
+    // so a main.py on the flash FS still executes as before.
+    // If the tracker exits (uncaught error), restart it instead of waiting
+    // in the REPL forever: without a UART1 connection the REPL blocks and
+    // the board appears hung (observed 2026-12-22: frozen LEDs, no reconnect).
+    for (;;) {
+        pyexec_frozen_module("tracker.py");
+        mp_hal_stdout_tx_str("[mp] tracker exited, restarting in 5 s\r\n");
+        OS_Sleep(5000);
     }
-    // pyexec_file("boot.py");
-    // if (pyexec_mode_kind == PYEXEC_MODE_FRIENDLY_REPL) {
-    //     pyexec_file("main.py");
-    // }
-    pyexec_event_repl_init();
+    // pyexec_event_repl_init();
     
-    uint8_t reset = 0;
-    while (1) if (OS_WaitEvent(microPyTaskHandle, (void**)&event, OS_TIME_OUT_WAIT_FOREVER)) {
+    // while (1) if (OS_WaitEvent(microPyTaskHandle, (void**)&event, OS_TIME_OUT_WAIT_FOREVER)) {
+    while (1) {
 
-        Trace(1,"microPy task received event:%d",event->id);
-        // PM_SetSysMinFreq(PM_SYS_FREQ_178M);
-
-        switch(event->id) {
+        /* switch(event->id) {
             case MICROPY_EVENT_ID_UART_RECEIVED: {
                 uint8_t c;
                 Trace(1, "micropy task received data length: %d", event->param1);
@@ -217,9 +220,17 @@ soft_reset:
         }
 
         OS_Free(event->pParam1);
-        OS_Free(event);
-        if (reset) break;
-        // PM_SetSysMinFreq(PM_SYS_FREQ_32K);
+        OS_Free(event);*/
+
+        if (pyexec_mode_kind == PYEXEC_MODE_RAW_REPL) {
+            if (pyexec_raw_repl() != 0) {
+                break;
+            }
+        } else {
+            if (pyexec_friendly_repl() != 0) {
+                break;
+            }
+        }
     }
 
 #if MICROPY_ENABLE_GC
@@ -235,11 +246,18 @@ soft_reset:
 
 void EventDispatch(API_Event_t* pEvent)
 {
-    uint32_t len = 0;
     switch(pEvent->id)
     {
         case API_EVENT_ID_POWER_ON:
             modmachine_notify_power_on(pEvent);
+            break;
+
+        case API_EVENT_ID_KEY_DOWN:
+            modmachine_notify_power_key_down(pEvent);
+            break;
+        
+        case API_EVENT_ID_KEY_UP:
+            modmachine_notify_power_key_up(pEvent);
             break;
 
         // Network
@@ -302,6 +320,10 @@ void EventDispatch(API_Event_t* pEvent)
             modcellular_notify_act(pEvent);
             break;
 
+        case API_EVENT_ID_NETWORK_AVAILABEL_OPERATOR:
+            modcellular_notify_ntwlist(pEvent);
+            break;
+
         // SMS
         // ===
 
@@ -328,10 +350,39 @@ void EventDispatch(API_Event_t* pEvent)
             modcellular_notify_signal(pEvent);
             break;
 
+        case API_EVENT_ID_NETWORK_CELL_INFO:
+            modcellular_notify_cell_info(pEvent);
+            break;
+
+        // Call
+        // ====
+
+        case API_EVENT_ID_CALL_INCOMING:
+            modcellular_notify_call_incoming(pEvent);
+            break;
+
+        case API_EVENT_ID_CALL_HANGUP:
+            modcellular_notify_call_hangup(pEvent);
+            break;
+
+        // USSD
+        // ====
+        case API_EVENT_ID_USSD_SEND_SUCCESS:
+            modcellular_notify_ussd_sent(pEvent);
+            break;
+
+        case API_EVENT_ID_USSD_SEND_FAIL:
+            modcellular_notify_ussd_failed(pEvent);
+            break;
+
+        case API_EVENT_ID_USSD_IND:
+            modcellular_notify_incoming_ussd(pEvent);
+            break;
+
         // UART
         // ====
         case API_EVENT_ID_UART_RECEIVED:
-            Trace(1,"UART%d received:%d,%s",pEvent->param1,pEvent->param2,pEvent->pParam1);
+            /*Trace(1,"UART%d received:%d,%s",pEvent->param1,pEvent->param2,pEvent->pParam1);
             if(pEvent->param1 == UART1)
             {
                 MicroPy_Event_t* event = (MicroPy_Event_t*)OS_Malloc(sizeof(MicroPy_Event_t));
@@ -360,8 +411,8 @@ void EventDispatch(API_Event_t* pEvent)
                 memset((void*)event,0,sizeof(MicroPy_Event_t));
                 event->id = MICROPY_EVENT_ID_UART_RECEIVED;
                 event->param1 = len;
-                OS_SendEvent(microPyTaskHandle, (void*)event, OS_TIME_OUT_WAIT_FOREVER, 0);
-            }
+                OS_SendEvent(microPyTaskHandle, (void*) event, OS_TIME_OUT_WAIT_FOREVER, 0);
+            }*/
             break;
 
         // GPS
@@ -387,13 +438,10 @@ void AppMainTask(void *pData)
     {
         if(OS_WaitEvent(mainTaskHandle, (void**)&event, OS_TIME_OUT_WAIT_FOREVER))
         {
-            // PM_SetSysMinFreq(PM_SYS_FREQ_178M);//set back system min frequency to 178M or higher(/lower) value
             EventDispatch(event);
             OS_Free(event->pParam1);
             OS_Free(event->pParam2);
             OS_Free(event);
-            // PM_SetSysMinFreq(PM_SYS_FREQ_32K);//release system freq to enter sleep mode to save power,
-                                              //system remain runable but slower, and close eripheral not using
         }
     }
 }
@@ -404,18 +452,12 @@ void _Main(void)
 }
 
 
-int mp_hal_stdin_rx_chr(void) {
-    uint8_t c;
-    for (;;) {
-        if (Buffer_Gets(&fifoBuffer, &c, 1))
-            return c;
-        MICROPY_EVENT_POLL_HOOK
-        OS_Sleep(1);
-    }
-}
-
 
 #if MICROPY_DEBUG_VERBOSE
+
+char trace_debug_buffer[64];
+size_t trace_debug_buffer_len = 0;
+
 int DEBUG_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -425,14 +467,20 @@ int DEBUG_printf(const char *fmt, ...) {
 }
 
 STATIC void debug_print_strn(void *env, const char *str, size_t len) {
-    (void)env;
-    char p[len+1];
-    // char* p =  (char*)OS_Malloc(len+1);
-    // if(!p)
-    //     return;
-    memcpy(p,str,len);
-    p[len] = 0;
-    Trace(2,p);
+    (void) env;
+
+    for (size_t i=0; i<len; i++) {
+
+        if (trace_debug_buffer_len == sizeof(trace_debug_buffer) - 1 || str[i] == '\n') {
+            // flush
+            Trace(2, trace_debug_buffer);
+            memset(trace_debug_buffer, 0, sizeof(trace_debug_buffer));
+            trace_debug_buffer_len = 0;
+        }
+
+        if (str[i] != '\n') trace_debug_buffer[trace_debug_buffer_len++] = str[i];
+
+    }
 }
 
 const mp_print_t mp_debug_print = {NULL, debug_print_strn};

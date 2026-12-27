@@ -1,8 +1,12 @@
-mkfile_path := $(abspath $(lastword $(MAKEFILE_LIST)))  #获取当前正在执行的makefile的绝对路径
+mkfile_path := $(abspath $(lastword $(MAKEFILE_LIST)))  
 PATH_CURR := $(strip $(patsubst %/, %, $(dir ${mkfile_path})))
 PATH_MICROPY := $(strip $(patsubst %/ports/, %, $(dir ${PATH_CURR})))
 CSDK_PATH := ${PATH_MICROPY}/lib/GPRS_C_SDK
 include ../../py/mkenv.mk
+
+CSDTK_PATH = ${PATH_MICROPY}/lib/csdtk42-linux
+# mips-elf-* compiler libraries
+export LD_LIBRARY_PATH=$(CSDTK_PATH)/lib:$(CSDTK_PATH)/mingw32/usr/lib
 
 include ${CSDK_PATH}/platform/csdk/memd.def
 include ${CSDK_PATH}/platform/chip/defs/8955_base.def
@@ -21,15 +25,21 @@ $(info Compile Version:$(CFG_RELEASE))
 # qstr definitions (must come before including py.mk)
 QSTR_DEFS = qstrdefsport.h
 
+#############################################
 
+# MicroPython feature configurations
+MICROPY_PY_USSL = 1
+MICROPY_SSL_AXTLS = 1
+AXTLS_DEFS_EXTRA = -Dabort=abort_ -include time.h -DRT_MAX_PLAIN_LENGTH=1024 -DRT_EXTRA=4096
+
+FROZEN_MANIFEST ?= boards/manifest.py
+
+# include py core make definitions
+include $(TOP)/py/py.mk
 
 #############################################
 
-
-FROZEN_MPY_DIR ?= modules
-
-#############################################
-CROSS_COMPILE = mips-elf-
+CROSS_COMPILE = $(CSDTK_PATH)/bin/mips-elf-
 MAKE = make
 LD  := $(CROSS_COMPILE)ld
 LDPP := $(CROSS_COMPILE)cpp -C -P -undef
@@ -51,7 +61,8 @@ PLATFORM_ELF_PATH := ${wildcard ${PLATFORM_ELF_FOLDER_PATH}/*.elf}
 PLATFORM_ELF_NAME := ${notdir ${PLATFORM_ELF_PATH}}
 PLATFORM_LOD_PATH := ${CSDK_PATH}/platform/csdk/${strip ${CFG_RELEASE}}
 PLATFORM_LOD_FILE := ${wildcard ${PLATFORM_LOD_PATH}/*.lod}
-ELFCOMBINE_TOOL := ${CSDK_PATH}/platform/compilation/elfCombine.pl
+ELFCOMBINE_TOOL := PATH=$$PATH:$(CSDTK_PATH)/bin ${CSDK_PATH}/platform/compilation/elfCombine.pl
+SRECMAP_TOOL := $(CSDTK_PATH)/bin/srecmap 
 TARGET_FILE := ${BUILD_PATH_ABS}/targetgen
 MAP_CFG_FILE := ${CSDK_PATH}/platform/compilation/8955_map_cfg
 LODCOMBINE_TOOL := ${CSDK_PATH}/platform/compilation/lodtool.py
@@ -81,14 +92,9 @@ LDFLAGS	+= -L${LIBGCC_PATH} -lgcc
 LDFLAGS += --warn-common  --error-unresolved-symbols 
 FULL_SRC_OBJECTS := 
 LD_OPTIONAL_OBJECTS := 
-########################################3###
+
 INC += -I.
 INC += -I$(TOP)
-# INC += -I$(TOP)/lib/axtls/crypto
-# INC += -I$(TOP)/lib/axtls/ssl
-# INC += -I$(TOP)/extmod/axtls-include
-# INC += -I$(TOP)/extmod/crypto-algorithms
-# INC += -I$(TOP)/lib/netutils
 INC += -I$(BUILD_PATH_ABS)
 INC += -I${CSDK_PATH}/include \
        -I${CSDK_PATH}/include/std_inc \
@@ -114,12 +120,11 @@ CFLAGS += $(CFLAGS_MOD)
 
 ASFLAGS = --warn -EL -march=xcpu -mtune=xcpu
 
-LIBS =
-
 SRC_C = \
 	main.c \
 	posix_helpers.c \
 	fatal.c \
+	uart.c \
 	help.c \
 	modmachine.c \
 	machine_pin.c \
@@ -131,36 +136,34 @@ SRC_C = \
 	modchip.c \
 	file_io.c \
 	modcellular.c \
+	modaudio.c \
 	modgps.c \
 	modusocket.c \
-	modi2c.c
+	modi2c.c \
+	machine_adc.c \
+	machine_uart.c \
+	machine_rtc.c
 
 
 LIB_SRC_C = $(addprefix lib/,\
 	mp-readline/readline.c \
+	netutils/netutils.c \
+	timeutils/timeutils.c \
 	utils/pyexec.c \
 	utils/interrupt_char.c \
 	utils/sys_stdio_mphal.c \
-	timeutils/timeutils.c \
-	netutils/netutils.c \
 	)
 
 LIB_SRC_C += \
 	lib/oofatfs/ff.c \
 	lib/oofatfs/ffunicode.c
 
+DRIVERS_SRC_C = $(addprefix drivers/,\
+	bus/softspi.c \
+        )
+
 SRC_S = \
 	gchelper.s
-
-MICROPY_PY_USSL = 1
-MICROPY_SSL_AXTLS = 1
-MICROPY_PY_UHASHLIB = 1
-MICROPY_PY_UHASHLIB_SHA1 = 1
-MICROPY_PY_UHASHLIB_SHA256 = 1
-MICROPY_PY_UCRYPTOLIB = 1
-AXTLS_DEFS_EXTRA = -Dabort=abort_ -include time.h -DRT_MAX_PLAIN_LENGTH=1024 -DRT_EXTRA=4096
-# include py core make definitions
-include $(TOP)/py/py.mk
 
 OBJ_MP =
 OBJ_MP += $(PY_O)
@@ -172,7 +175,6 @@ OBJ += $(addprefix $(BUILD_PATH)/, $(SRC_S:.s=.o))
 OBJ += $(addprefix $(BUILD_PATH)/, $(SRC_MOD:.c=.o))
 OBJ += $(addprefix $(BUILD_PATH)/, $(EXTMOD_SRC_C:.c=.o))
 OBJ += $(addprefix $(BUILD_PATH)/, $(DRIVERS_SRC_C:.c=.o))
-OBJ += ../../extmod/crypto-algorithms/sha256.o
 
 # List of sources for qstr extraction
 SRC_QSTR += $(SRC_C)  $(LIB_SRC_C) 
@@ -183,11 +185,12 @@ all: lod
 
 lod: ${HEX}
 	$(Q)$(MAKE) targetgen
-	$(Q)srecmap -c ${MAP_CFG_FILE} -m ${FLSH_MODEL} -b ${TARGET_FILE} ${HEX} ${LODBASE} ${STDOUT_NULL}
+	$(Q)$(SRECMAP_TOOL) -c ${MAP_CFG_FILE} -m ${FLSH_MODEL} -b ${TARGET_FILE} ${HEX} ${LODBASE} ${STDOUT_NULL}
 	$(Q)python $(LODCOMBINE_TOOL) merge --platform $(PLATFORM_LOD_FILE) --app $(LOD_FILE) --out $(WITH_PLT_LOD_FILE)
 	$(ECHO) "BUILD OK"
 
 ${BIN}: $(OBJ)
+	@echo "$(shell ./build-libcsdk.sh)"
 	$(ECHO) "LINK $@"
 	$(Q)test -f ${LD_FILE} && chmod +w ${LD_FILE} || echo ""
 	$(Q)${LDPP} ${LDPPFLAGS} ${LD_SRC} > ${LD_FILE}
@@ -201,7 +204,7 @@ bin: ${BIN}
 	$(Q)${MKDIR} -p ${BIN_PATH}
 	$(Q)${CP} -f ${BIN} ${BIN_PATH}
 	$(Q)${CP} -f ${PLATFORM_ELF_PATH} ${BIN_PATH}
-	$(Q)${OBJCOPY} --strip-symbols=${STRIP_SYMBOL_FILE} -N send_packet -N calloc ${BIN_PATH}/${FIRMWARE_NAME}.elf ${BIN_PATH}/${FIRMWARE_NAME}.elf
+	$(Q)${OBJCOPY} --strip-symbols=${STRIP_SYMBOL_FILE} -N send_packet -N calloc -N ff_oem2uni -N ff_uni2oem ${BIN_PATH}/${FIRMWARE_NAME}.elf ${BIN_PATH}/${FIRMWARE_NAME}.elf
 	$(Q)${ELFCOMBINE_TOOL} -e1 ${BIN_PATH}/${FIRMWARE_NAME}.elf -e2 ${BIN_PATH}/${PLATFORM_ELF_NAME} -o ${BIN_PATH}/${FIRMWARE_NAME}_final.elf
 	$(Q)${RM} -f ${BIN_PATH}/${FIRMWARE_NAME}.elf
 	$(Q)${RM} -f ${BIN_PATH}/${PLATFORM_ELF_NAME}
@@ -235,10 +238,6 @@ targetgen:
 	@${ECHO} "#############################################"    >> $(TARGET_FILE)
 	@${ECHO} "# others"                                  	    >> $(TARGET_FILE)
 	@${ECHO} "#############################################"    >> $(TARGET_FILE)
-
-
-
-
 
 
 include $(TOP)/py/mkrules.mk

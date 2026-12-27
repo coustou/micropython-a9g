@@ -1,3 +1,6 @@
+// Options to control how MicroPython is built for this port,
+// overriding defaults in py/mpconfig.h.
+
 #ifndef __MPCONFIGPORT_H
 #define __MPCONFIGPORT_H
 
@@ -5,18 +8,25 @@
 #include <stdint.h>
 #include <unistd.h>
 
+#include "api_sys.h"
+
+// Redirect mp_hal_stdout_tx_str* to the debug HST-UART (0xA1A14000, 921600,
+// already configured by the platform) instead of the dupterm/UART1 stdout.
+// REPL input and machine.UART stay untouched.
+#define MICROPY_STDOUT_HST                  (1)
+
 // options to control how MicroPython is built
 
 
-#define MICROPY_DEBUG_VERBOSE       (0)
-#define MICROPY_DEBUG_PRINTER       (&mp_debug_print)
+#define MICROPY_DEBUG_VERBOSE               (0)
+#define MICROPY_DEBUG_PRINTER               (&mp_debug_print)
 
 
-#define MICROPY_OBJ_REPR            (MICROPY_OBJ_REPR_A)
-#define MICROPY_NLR_SETJMP          (1)
+#define MICROPY_OBJ_REPR                    (MICROPY_OBJ_REPR_A)
+#define MICROPY_NLR_SETJMP                  (1)
 
 // memory allocation policies
-#define MICROPY_ALLOC_PATH_MAX      (256)
+#define MICROPY_ALLOC_PATH_MAX              (256)
 
 
 // compiler configuration
@@ -30,13 +40,14 @@
 #define MICROPY_OPT_MPZ_BITWISE             (1)
 
 // Python internal features
+#define MICROPY_PY_SYS_EXC_INFO             (1)
 #define MICROPY_ENABLE_COMPILER             (1)
-#define MICROPY_REPL_EVENT_DRIVEN           (1)
+#define MICROPY_REPL_EVENT_DRIVEN           (0)
 #define MICROPY_ENABLE_GC                   (1)
 #define MICROPY_LONGINT_IMPL                (MICROPY_LONGINT_IMPL_MPZ)
 #define MICROPY_FLOAT_IMPL                  (MICROPY_FLOAT_IMPL_DOUBLE)
 #define MICROPY_MODULE_FROZEN_MPY           (1)
-#define MICROPY_ENABLE_FINALISER            (1)
+#define MICROPY_ENABLE_FINALISER            (MICROPY_ENABLE_GC)
 #define MICROPY_STACK_CHECK                 (1)
 #define MICROPY_ENABLE_EMERGENCY_EXCEPTION_BUF (1)
 #define MICROPY_KBD_EXCEPTION               (1)
@@ -59,6 +70,8 @@
 #define MICROPY_ENABLE_SCHEDULER            (1)
 #define MICROPY_SCHEDULER_DEPTH             (8)
 #define MICROPY_COMP_CONST                  (1)
+#define MICROPY_BEGIN_ATOMIC_SECTION()      SYS_EnterCriticalSection()
+#define MICROPY_END_ATOMIC_SECTION(state)   SYS_ExitCriticalSection(state)
 
 // MCU definition
 #define MP_ENDIANNESS_LITTLE                (1)
@@ -78,6 +91,7 @@
 #define MICROPY_PY_BUILTINS_SET             (1)
 #define MICROPY_PY_BUILTINS_SLICE           (1)
 #define MICROPY_PY_BUILTINS_SLICE_ATTRS     (1)
+#define MICROPY_PY_BUILTINS_SLICE_INDICES   (1)
 #define MICROPY_PY_BUILTINS_FROZENSET       (1)
 #define MICROPY_PY_BUILTINS_PROPERTY        (1)
 #define MICROPY_PY_BUILTINS_RANGE_ATTRS     (1)
@@ -129,6 +143,7 @@
 
 
 // extended modules
+#define MICROPY_PY_UASYNCIO                 (1)
 #define MICROPY_PY_UCTYPES                  (1)
 #define MICROPY_PY_UZLIB                    (1)
 #define MICROPY_PY_UJSON                    (1)
@@ -136,33 +151,31 @@
 #define MICROPY_PY_URE_SUB                  (1)
 #define MICROPY_PY_UHEAPQ                   (1)
 #define MICROPY_PY_UTIMEQ                   (1)
-// #define MICROPY_PY_UHASHLIB                 (1)
-// #define MICROPY_PY_UHASHLIB_SHA1            (1)
-// #define MICROPY_PY_UHASHLIB_SHA256          (1)
-// #define MICROPY_PY_UCRYPTOLIB               (1)
+#define MICROPY_PY_UHASHLIB                 (MICROPY_PY_USSL)
+#define MICROPY_PY_UHASHLIB_MD5             (MICROPY_PY_USSL)
+#define MICROPY_PY_UHASHLIB_SHA1            (MICROPY_PY_USSL)
+#define MICROPY_PY_UHASHLIB_SHA256          (MICROPY_PY_USSL)
+#define MICROPY_PY_UCRYPTOLIB               (MICROPY_PY_USSL)
 #define MICROPY_PY_UBINASCII                (1)
 #define MICROPY_PY_UBINASCII_CRC32          (1)
 #define MICROPY_PY_URANDOM                  (1)
 #define MICROPY_PY_URANDOM_EXTRA_FUNCS      (1)
-#define MICROPY_PY_OS_DUPTERM               (0)
+#define MICROPY_PY_OS_DUPTERM               (2)
 #define MICROPY_PY_MACHINE                  (1)
 #define MICROPY_PY_MACHINE_PIN_MAKE_NEW     mp_pin_make_new
 // #define MICROPY_PY_MACHINE_PULSE            (1)
 // #define MICROPY_PY_MACHINE_I2C              (1)
-// #define MICROPY_PY_MACHINE_SPI              (1)
+#define MICROPY_PY_MACHINE_SPI              (1)
 // #define MICROPY_PY_MACHINE_SPI_MSB          (1)
 // #define MICROPY_PY_MACHINE_SPI_LSB          (1)
 // #define MICROPY_PY_MACHINE_SPI_MAKE_NEW     machine_hw_spi_make_new
-// #define MICROPY_HW_SOFTSPI_MIN_DELAY        (0)
-// #define MICROPY_HW_SOFTSPI_MAX_BAUDRATE     (ets_get_cpu_frequency() * 1000000 / 200) // roughly
+#define MICROPY_HW_SOFTSPI_MIN_DELAY        (0)
+#define MICROPY_HW_SOFTSPI_MAX_BAUDRATE     (500000)
 // #define MICROPY_PY_USSL                     (1)
 // #define MICROPY_SSL_AXTLS                   (1)
 // #define MICROPY_SSL_MBEDTLS                 (1)
 // #define MICROPY_PY_USSL_FINALISER           (1)
-// #define MICROPY_PY_WEBSOCKET                (1)
-// #define MICROPY_PY_WEBREPL                  (1)
 #define MICROPY_PY_FRAMEBUF                 (1)
-// #define MICROPY_PY_USOCKET_EVENTS           (MICROPY_PY_WEBREPL)
 
 
 // fatfs configuration
@@ -174,9 +187,9 @@
 #define mp_type_textio                      mp_type_vfs_fat_textio
 
 
-// #define MICROPY_VFS                         (1)
-// #define MICROPY_VFS_FAT                     (1)
-// #define MICROPY_READER_VFS                  (1)
+#define MICROPY_VFS                         (1)
+#define MICROPY_VFS_FAT                     (1)
+#define MICROPY_READER_VFS                  (1)
 
 // use vfs's functions for import stat and builtin open
 #ifdef MICROPY_VFS
@@ -201,6 +214,7 @@ extern const struct _mp_obj_module_t uos_module;
 extern const struct _mp_obj_module_t utime_module;
 extern const struct _mp_obj_module_t chip_module;
 extern const struct _mp_obj_module_t cellular_module;
+extern const struct _mp_obj_module_t audio_module;
 extern const struct _mp_obj_module_t gps_module;
 extern const struct _mp_obj_module_t usocket_module;
 extern const struct _mp_obj_module_t i2c_module;
@@ -211,25 +225,10 @@ extern const struct _mp_obj_module_t i2c_module;
     { MP_OBJ_NEW_QSTR(MP_QSTR_utime), (mp_obj_t)&utime_module }, \
     { MP_OBJ_NEW_QSTR(MP_QSTR_chip), (mp_obj_t)&chip_module }, \
     { MP_OBJ_NEW_QSTR(MP_QSTR_cellular), (mp_obj_t)&cellular_module }, \
+    { MP_OBJ_NEW_QSTR(MP_QSTR_audio), (mp_obj_t)&audio_module }, \
     { MP_OBJ_NEW_QSTR(MP_QSTR_gps), (mp_obj_t)&gps_module }, \
     { MP_OBJ_NEW_QSTR(MP_QSTR_usocket), (mp_obj_t)&usocket_module }, \
     { MP_OBJ_NEW_QSTR(MP_QSTR_i2c), (mp_obj_t)&i2c_module }, \
-
-#define MICROPY_PORT_BUILTIN_MODULE_WEAK_LINKS \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_binascii), (mp_obj_t)&mp_module_ubinascii }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_collections), (mp_obj_t)&mp_module_collections }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_errno), (mp_obj_t)&mp_module_uerrno }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_heapq), (mp_obj_t)&mp_module_uheapq }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_io), (mp_obj_t)&mp_module_io }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_json), (mp_obj_t)&mp_module_ujson }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_os), (mp_obj_t)&uos_module }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_socket), (mp_obj_t)&usocket_module }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_ssl), (mp_obj_t)&mp_module_ussl }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_time), (mp_obj_t)&utime_module }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_random), (mp_obj_t)&mp_module_urandom }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_re), (mp_obj_t)&mp_module_ure }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_struct), (mp_obj_t)&mp_module_ustruct }, \
-    { MP_OBJ_NEW_QSTR(MP_QSTR_zlib), (mp_obj_t)&mp_module_uzlib }, \
 
 // type definitions for the specific machine
 
@@ -248,35 +247,32 @@ typedef long mp_off_t;
 
 #define MP_PLAT_PRINT_STRN(str, len) mp_hal_stdout_tx_strn_cooked(str, len)
 
-// We need to provide a declaration/definition of alloca()
-#include <stdlib.h>
-
+#define MICROPY_MPHALPORT_H "mphalport.h"
 #define MICROPY_HW_BOARD_NAME   "A9/A9G module"
 #define MICROPY_HW_MCU_NAME     "RDA8955"
 #define MICROPY_PY_SYS_PLATFORM "gprs_a9"
 
-
 #define MP_STATE_PORT MP_STATE_VM
 
 #define MICROPY_PORT_ROOT_POINTERS \
-    const char *readline_hist[8];
+    const char *readline_hist[8]; \
+    byte *uart_rxbuf[2];
 
 #include "csdk_config.h"
 
 #if MICROPY_PY_THREAD
 #define MICROPY_EVENT_POLL_HOOK \
     do { \
-        extern void mp_handle_pending(void); \
-        mp_handle_pending(); \
-        MICROPY_PY_USOCKET_EVENTS_HANDLER \
+        extern void mp_handle_pending(bool); \
+        mp_handle_pending(true); \
         MP_THREAD_GIL_EXIT(); \
         MP_THREAD_GIL_ENTER(); \
     } while (0);
 #else
 #define MICROPY_EVENT_POLL_HOOK \
     do { \
-        extern void mp_handle_pending(void); \
-        mp_handle_pending(); \
+        extern void mp_handle_pending(bool); \
+        mp_handle_pending(true); \
     } while (0);
 #endif
 
@@ -286,4 +282,6 @@ typedef long mp_off_t;
 // printer for debugging output
 extern const struct _mp_print_t mp_debug_print;
 #endif
+
+#define mp_hal_stdio_poll(poll_flags) (0) // not implemented
 
