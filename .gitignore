@@ -20,9 +20,10 @@
 ######################
 *.swp
 
-# Build directory
+# Build directories
 ######################
 build/
+build-*/
 
 # Test failure outputs
 ######################
@@ -42,5 +43,4 @@ user.props
 # Generated rst files
 ######################
 genrst/
-ports/gprs_a9/frozen/config_local.py
 ports/gprs_a9/frozen/config_local.py

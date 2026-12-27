@@ -60,7 +60,10 @@ PLATFORM_ELF_FOLDER_PATH := ${CSDK_PATH}/platform/csdk/debug
 PLATFORM_ELF_PATH := ${wildcard ${PLATFORM_ELF_FOLDER_PATH}/*.elf}
 PLATFORM_ELF_NAME := ${notdir ${PLATFORM_ELF_PATH}}
 PLATFORM_LOD_PATH := ${CSDK_PATH}/platform/csdk/${strip ${CFG_RELEASE}}
-PLATFORM_LOD_FILE := ${wildcard ${PLATFORM_LOD_PATH}/*.lod}
+# Приоритет: lod из platform_lod/ (форк несёт платформу V2131, т.к. сабмодуль
+# SDK содержит только V2130), иначе — lod из сабмодуля SDK.
+PLATFORM_LOD_OVERRIDE := ${wildcard ${PATH_CURR}/platform_lod/*.lod}
+PLATFORM_LOD_FILE := ${if ${PLATFORM_LOD_OVERRIDE},${PLATFORM_LOD_OVERRIDE},${wildcard ${PLATFORM_LOD_PATH}/*.lod}}
 ELFCOMBINE_TOOL := PATH=$$PATH:$(CSDTK_PATH)/bin ${CSDK_PATH}/platform/compilation/elfCombine.pl
 SRECMAP_TOOL := $(CSDTK_PATH)/bin/srecmap 
 TARGET_FILE := ${BUILD_PATH_ABS}/targetgen
