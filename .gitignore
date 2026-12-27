@@ -44,3 +44,4 @@ user.props
 ######################
 genrst/
 ports/gprs_a9/frozen/config_local.py
+lib/csdtk42-linux
