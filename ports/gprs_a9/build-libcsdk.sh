@@ -31,8 +31,21 @@ fi
 
 function apply_patches()
 {
-    echo ">> patching csdk lod"
-    ./libcsdk-patches/patch-lod.py ../../lib/GPRS_C_SDK/platform/csdk/debug/SW_V2131_csdk.lod
+    # патчим платформенный lod; в клоне форка он лежит в superproject
+    # (platform_lod/), в старой раскладке — в сабмодуле SDK
+    local lod_super="../../micropython-a9g/ports/gprs_a9/platform_lod/SW_V2131_csdk.lod"
+    local lod_sub="../../lib/GPRS_C_SDK/platform/csdk/debug/SW_V2131_csdk.lod"
+    local lod_target=""
+    if [[ -f "$lod_super" ]]; then
+        lod_target="$lod_super"
+    elif [[ -f "$lod_sub" ]]; then
+        lod_target="$lod_sub"
+    else
+        echo ">> platform lod not found, skip patch"
+        return 0
+    fi
+    echo ">> patching csdk lod: $lod_target"
+    ./libcsdk-patches/patch-lod.py "$lod_target"
 }
 
 function generate_CSDK_lib()
