@@ -1,3 +1,19 @@
+# MicroPython for A9/A9G — GPS tracker fork
+
+> **This is a fork.** This repository is a working fork of
+> [pulkin/micropython](https://github.com/pulkin/micropython) (the A9/A9G GPS+GSM
+> port, see `ports/gprs_a9/`) maintained for a real-world GPS tracker project.
+>
+> On top of the upstream port it carries:
+> - a frozen GPS tracker application (`ports/gprs_a9/frozen/`): WebSocket
+>   telemetry, voice channel, offline buffering, watchdog handling;
+> - port stability fixes: bounded (select-gated) socket I/O, an independent
+>   hardware-watchdog feeder with main-loop liveness check
+>   (`machine.watchdog_liveness()`), and Ctrl-C handling disabled on the noisy
+>   HST-UART (all detailed in the commit history).
+>
+> Everything below is the original upstream README.
+
 Important
 ---------
 
