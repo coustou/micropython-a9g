@@ -891,9 +891,77 @@ def read_accuracy():
     return None
 
 
-def fmt_location(lat, lon, spd, stale, acc=None):
-    """Кадр location; acc — оценка точности (м), необязательное поле
-    протокола (спека 005): сервер сохраняет в locations.accuracy_m."""
+def read_gps_telemetry():
+    """Телеметрия GPS для кадра location (спека 039): dict с полями
+    sat_tracked/sat_visible (спутники в фиксе/в обзоре), fix (качество
+    фикса GGA), alt (высота GGA, м), hdg (курс VTG, градусы) — только
+    те, что читаются; None — нет ни одного. Все вызовы защищены:
+    телеметрия не может помешать отправке точки.
+
+    Сервер сохраняет поля в locations.{sat_tracked,sat_visible,fix_quality,
+    altitude_m,heading_deg} и отдаёт в API/SPA (тултип карты).
+    """
+    tele = {}
+    try:
+        nmea = gps.nmea_data()
+    except Exception:
+        nmea = None
+    # спутники: get_satellites() = (tracked из GGA, visible из GSV)
+    try:
+        tracked, visible = gps.get_satellites()
+        if tracked is not None and 0 <= int(tracked) <= 255:
+            tele["sat_tracked"] = int(tracked)
+        if visible is not None and 0 <= int(visible) <= 255:
+            tele["sat_visible"] = int(visible)
+    except Exception:
+        pass
+    if nmea:
+        try:
+            gga = nmea[2]
+            if gga and gga[3] is not None and 0 <= int(gga[3]) <= 255:
+                tele["fix"] = int(gga[3])
+        except Exception:
+            pass
+        try:
+            gga = nmea[2]
+            if gga and gga[6] is not None:
+                alt = float(gga[6])
+                if -10000.0 <= alt <= 10000.0:
+                    tele["alt"] = float("%.1f" % alt)
+        except Exception:
+            pass
+        try:
+            vtg = nmea[6]
+            if vtg and vtg[0] is not None:
+                hdg = float(vtg[0])
+                if 0.0 <= hdg <= 360.0:
+                    tele["hdg"] = float("%.1f" % hdg)
+        except Exception:
+            pass
+    return tele or None
+
+
+def _tele_log(tele):
+    """Суффикс строки лога с телеметрией (спека 039): '' или
+    ' sat=T/V fix=N alt=M hdg=D' — только присутствующие поля."""
+    if not tele:
+        return ""
+    out = ""
+    if "sat_tracked" in tele or "sat_visible" in tele:
+        out += " sat=%s/%s" % (tele.get("sat_tracked", -1), tele.get("sat_visible", -1))
+    if "fix" in tele:
+        out += " fix=%d" % tele["fix"]
+    if "alt" in tele:
+        out += " alt=%.1f" % tele["alt"]
+    if "hdg" in tele:
+        out += " hdg=%.1f" % tele["hdg"]
+    return out
+
+
+def fmt_location(lat, lon, spd, stale, acc=None, tele=None):
+    """Кадр location; acc — оценка точности (м, спека 005); tele — телеметрия
+    GPS (спека 039, read_gps_telemetry): необязательные поля протокола,
+    сервер сохраняет их в locations и отдаёт в API/SPA."""
     frame = {
         "type": "location",
         "lat": float("%.6f" % lat),
@@ -902,6 +970,17 @@ def fmt_location(lat, lon, spd, stale, acc=None):
     }
     if acc is not None:
         frame["acc"] = float("%.1f" % acc)
+    if tele:
+        for key in ("sat_tracked", "sat_visible", "fix"):
+            v = tele.get(key)
+            if v is not None and 0 <= int(v) <= 255:
+                frame[key] = int(v)
+        v = tele.get("alt")
+        if v is not None and -10000.0 <= float(v) <= 10000.0:
+            frame["alt"] = float("%.1f" % v)
+        v = tele.get("hdg")
+        if v is not None and 0.0 <= float(v) <= 360.0:
+            frame["hdg"] = float("%.1f" % v)
     if stale:
         frame["stale"] = True
     return json.dumps(frame)
@@ -1027,12 +1106,13 @@ class SdQueue(object):
                 n += 1
         return n
 
-    def buffer(self, ts, lat, lon, spd):
+    def buffer(self, ts, lat, lon, spd, tele=None):
         """Записать точку в очередь. False — не удалось (точка теряется,
         как и без функции; спека ФТ-6). При первой ошибке записи очередь
         отключается до следующей перезагрузки (ФТ-5): наблюдение
         2026-12-22 — дефектная карта исчезает из системы при записи
-        (`ENOENT`), повторные попытки усугубляют нестабильность."""
+        (`ENOENT`), повторные попытки усугубляют нестабильность.
+        tele — телеметрия GPS (спека 039), те же необязательные поля."""
         if not self.enabled:
             return False
         try:
@@ -1044,12 +1124,24 @@ class SdQueue(object):
                     # (F-0025), иначе счётчик врёт до перезагрузки.
                     self.pending = max(0, self.pending - deleted_lines)
             path = cfg.SD_QUEUE_DIR + "/" + self.cur_name
-            line = json.dumps({
+            row = {
                 "ts": int(ts),
                 "lat": float("%.6f" % lat),
                 "lon": float("%.6f" % lon),
                 "spd": float("%.1f" % (spd if spd >= 0 else 0.0)),
-            }) + "\n"
+            }
+            if tele:
+                for key in ("sat_tracked", "sat_visible", "fix"):
+                    v = tele.get(key)
+                    if v is not None and 0 <= int(v) <= 255:
+                        row[key] = int(v)
+                v = tele.get("alt")
+                if v is not None and -10000.0 <= float(v) <= 10000.0:
+                    row["alt"] = float("%.1f" % v)
+                v = tele.get("hdg")
+                if v is not None and 0.0 <= float(v) <= 360.0:
+                    row["hdg"] = float("%.1f" % v)
+            line = json.dumps(row) + "\n"
             with open(path, "a") as f:
                 f.write(line)
             self.cur_size += len(line)
@@ -1139,13 +1231,25 @@ class SdQueue(object):
                         continue  # пустая строка — мусор (ФТ-6)
                     try:
                         pt = json.loads(line)
-                        frame = json.dumps({
+                        frame_d = {
                             "type": "location",
                             "lat": float("%.6f" % pt["lat"]),
                             "lon": float("%.6f" % pt["lon"]),
                             "spd": float("%.1f" % pt["spd"]),
                             "ts": int(pt["ts"]),
-                        })
+                        }
+                        # телеметрия GPS (спека 039): строки старой прошивки без полей
+                        for key in ("sat_tracked", "sat_visible", "fix"):
+                            v = pt.get(key)
+                            if isinstance(v, int) and 0 <= v <= 255:
+                                frame_d[key] = v
+                        v = pt.get("alt")
+                        if isinstance(v, float) and -10000.0 <= v <= 10000.0:
+                            frame_d["alt"] = float("%.1f" % v)
+                        v = pt.get("hdg")
+                        if isinstance(v, float) and 0.0 <= v <= 360.0:
+                            frame_d["hdg"] = float("%.1f" % v)
+                        frame = json.dumps(frame_d)
                     except Exception as e:
                         log("sd queue skip line %s:%d (%s)" % (fname, lineno, e))
                         self._save_cursor(fname, lineno)
@@ -2373,10 +2477,11 @@ def run():
             send_self_number_once(ws, leds)
             fix = read_fix()
             if fix:
+                tele = read_gps_telemetry()
                 if store:
                     store.update(*fix)
-                send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy()), leds)
-                log("location sent lat=%.6f lon=%.6f" % fix)
+                send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy(), tele=tele), leds)
+                log("location sent lat=%.6f lon=%.6f%s" % (fix, _tele_log(tele)))
             else:
                 if store and store.last:
                     stale = store.last
@@ -2513,7 +2618,7 @@ def run():
                 if now >= next_report and fix:
                     phase_mark("send location")
                     _m = uart_mark("s")
-                    send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy()), leds)
+                    send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy(), tele=read_gps_telemetry()), leds)
                     if _m:
                         uart_raw("S")
                     log("location sent lat=%.6f lon=%.6f" % fix)
@@ -2568,7 +2673,7 @@ def run():
                 if fix:
                     ts = get_utc_ts(gpsmon.active)
                     if ts:
-                        sdq.buffer(ts, fix[0], fix[1], read_speed_kph())
+                        sdq.buffer(ts, fix[0], fix[1], read_speed_kph(), tele=read_gps_telemetry())
             time.sleep(0.2)
         backoff = min(cfg.CONNECT_BACKOFF_MAX_S, backoff * 2)
 
