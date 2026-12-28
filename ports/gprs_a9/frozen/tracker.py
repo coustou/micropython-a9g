@@ -2618,10 +2618,11 @@ def run():
                 if now >= next_report and fix:
                     phase_mark("send location")
                     _m = uart_mark("s")
-                    send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy(), tele=read_gps_telemetry()), leds)
+                    tele = read_gps_telemetry()
+                    send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy(), tele=tele), leds)
                     if _m:
                         uart_raw("S")
-                    log("location sent lat=%.6f lon=%.6f" % fix)
+                    log("location sent lat=%.6f lon=%.6f%s" % (fix, _tele_log(tele)))
                     next_report = now + report_interval
                 if now >= next_heartbeat:
                     phase_mark("send heartbeat")
