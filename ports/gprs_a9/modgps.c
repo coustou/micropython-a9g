@@ -27,6 +27,7 @@
  */
 
 #include "modgps.h"
+#include "modgps_fix.h"
 #include "timeout.h"
 
 #include "py/nlr.h"
@@ -124,14 +125,23 @@ STATIC mp_obj_t modgps_get_last_location(void) {
     // ========================================
     // Retrieves the last GPS location.
     // Returns:
-    //     Location reported by GPS: longitude and latitude (degrees).
+    //     Location reported by GPS: (latitude, longitude) degrees,
+    //     or None when there is no valid fix (RMC invalid or empty fields).
     // ========================================
     REQUIRES_VALID_GPS_INFO;
 
-    int temp = (int)(gpsInfo->rmc.latitude.value/gpsInfo->rmc.latitude.scale/100);
-    double latitude = temp+(double)(gpsInfo->rmc.latitude.value - temp*gpsInfo->rmc.latitude.scale*100)/gpsInfo->rmc.latitude.scale/60.0;
-    temp = (int)(gpsInfo->rmc.longitude.value/gpsInfo->rmc.longitude.scale/100);
-    double longitude = temp+(double)(gpsInfo->rmc.longitude.value - temp*gpsInfo->rmc.longitude.scale*100)/gpsInfo->rmc.longitude.scale/60.0;
+    double latitude;
+    double longitude;
+    // Без фикса minmea даёт пустым полям scale == 0; деление на такой
+    // scale — аппаратный trap на MIPS (break 7), поэтому отсекаем заранее.
+    if (!modgps_fix_to_degrees(gpsInfo->rmc.valid,
+                               gpsInfo->rmc.latitude.value,
+                               gpsInfo->rmc.latitude.scale,
+                               gpsInfo->rmc.longitude.value,
+                               gpsInfo->rmc.longitude.scale,
+                               &latitude, &longitude)) {
+        return mp_const_none;
+    }
     mp_obj_t tuple[2] = {
         mp_obj_new_float(latitude),
         mp_obj_new_float(longitude),
@@ -145,7 +155,8 @@ STATIC mp_obj_t modgps_get_location(void) {
     // ========================================
     // Retrieves the current GPS location.
     // Returns:
-    //     Location reported by GPS: longitude and latitude (degrees).
+    //     Location reported by GPS: longitude and latitude (degrees),
+    //     or None when there is no valid fix.
     // ========================================
     REQUIRES_GPS_ON;
 

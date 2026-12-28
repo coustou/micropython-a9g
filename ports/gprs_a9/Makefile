@@ -184,6 +184,12 @@ SRC_QSTR += $(SRC_C)  $(LIB_SRC_C)
 # Append any auto-generated sources that are needed by sources listed in SRC_QSTR
 SRC_QSTR_AUTO_DEPS +=
 
+.PHONY: host-test
+host-test:
+	@mkdir -p $(BUILD_PATH)
+	cc -std=c11 -Wall -Wextra -Werror -I. tests/test_modgps_fix.c -lm -o $(BUILD_PATH)/test_modgps_fix
+	$(BUILD_PATH)/test_modgps_fix
+
 all: lod
 
 lod: ${HEX}
