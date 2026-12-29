@@ -891,15 +891,34 @@ def read_accuracy():
     return None
 
 
-def read_gps_telemetry():
-    """Телеметрия GPS для кадра location (спека 039): dict с полями
+def read_gsm_signal():
+    """Уровень GSM-сигнала в dBm (спека 042): конверсия CSQ
+    (cellular.get_signal_quality() -> (rssi 0-31, rxqual)) —
+    dBm = -113 + 2*rssi, диапазон -113…-51; None — данных нет
+    (rssi None/99/вне диапазона, любая ошибка чтения).
+
+    Сервер сохраняет значение в locations.gsm_rssi_dbm и отдаёт
+    в API/SPA (тултип карты).
+    """
+    try:
+        rssi, _ = cellular.get_signal_quality()
+        if rssi is not None and 0 <= int(rssi) <= 31:
+            return -113 + 2 * int(rssi)
+    except Exception:
+        pass
+    return None
+
+
+def read_telemetry():
+    """Телеметрия для кадра location (спеки 039/042): dict с полями
     sat_tracked/sat_visible (спутники в фиксе/в обзоре), fix (качество
-    фикса GGA), alt (высота GGA, м), hdg (курс VTG, градусы) — только
-    те, что читаются; None — нет ни одного. Все вызовы защищены:
-    телеметрия не может помешать отправке точки.
+    фикса GGA), alt (высота GGA, м), hdg (курс VTG, градусы),
+    gsig (уровень GSM-сигнала, dBm) — только те, что читаются;
+    None — нет ни одного. Все вызовы защищены: телеметрия не может
+    помешать отправке точки.
 
     Сервер сохраняет поля в locations.{sat_tracked,sat_visible,fix_quality,
-    altitude_m,heading_deg} и отдаёт в API/SPA (тултип карты).
+    altitude_m,heading_deg,gsm_rssi_dbm} и отдаёт в API/SPA (тултип карты).
     """
     tele = {}
     try:
@@ -938,12 +957,18 @@ def read_gps_telemetry():
                     tele["hdg"] = float("%.1f" % hdg)
         except Exception:
             pass
+    try:
+        gsig = read_gsm_signal()
+        if gsig is not None:
+            tele["gsig"] = gsig
+    except Exception:
+        pass
     return tele or None
 
 
 def _tele_log(tele):
-    """Суффикс строки лога с телеметрией (спека 039): '' или
-    ' sat=T/V fix=N alt=M hdg=D' — только присутствующие поля."""
+    """Суффикс строки лога с телеметрией (спеки 039/042): '' или
+    ' sat=T/V fix=N alt=M hdg=D gsig=-67' — только присутствующие поля."""
     if not tele:
         return ""
     out = ""
@@ -955,12 +980,14 @@ def _tele_log(tele):
         out += " alt=%.1f" % tele["alt"]
     if "hdg" in tele:
         out += " hdg=%.1f" % tele["hdg"]
+    if "gsig" in tele:
+        out += " gsig=%d" % tele["gsig"]
     return out
 
 
 def fmt_location(lat, lon, spd, stale, acc=None, tele=None):
     """Кадр location; acc — оценка точности (м, спека 005); tele — телеметрия
-    GPS (спека 039, read_gps_telemetry): необязательные поля протокола,
+    GPS/GSM (спеки 039/042, read_telemetry): необязательные поля протокола,
     сервер сохраняет их в locations и отдаёт в API/SPA."""
     frame = {
         "type": "location",
@@ -981,6 +1008,9 @@ def fmt_location(lat, lon, spd, stale, acc=None, tele=None):
         v = tele.get("hdg")
         if v is not None and 0.0 <= float(v) <= 360.0:
             frame["hdg"] = float("%.1f" % v)
+        v = tele.get("gsig")
+        if v is not None and -113 <= int(v) <= -51:
+            frame["gsig"] = int(v)
     if stale:
         frame["stale"] = True
     return json.dumps(frame)
@@ -1014,6 +1044,28 @@ class SdQueue(object):
         except Exception as e:
             self._log_unavailable(e)
             log("sd queue disabled: write probe failed (no card?)")
+            self._diag_dump(e)  # F-0033: временно, до решения вопроса TF
+
+    def _diag_dump(self, e):
+        """Разовая диагностика при старте без карты (F-0033): содержимое
+        корня ФС, точные ошибки mkdir/open по /t. Убрать после решения."""
+        try:
+            log("sd diag: root=%r" % (os.listdir("/"),))
+        except Exception as e2:
+            log("sd diag: listdir(/) failed: %r" % e2)
+        for p in ("/t", cfg.SD_QUEUE_DIR):
+            try:
+                os.mkdir(p)
+                log("sd diag: mkdir %s ok" % p)
+            except Exception as e2:
+                log("sd diag: mkdir %s -> %r" % (p, e2))
+        try:
+            f = open("/t/diag.txt", "w")
+            f.write("d")
+            f.close()
+            log("sd diag: write /t/diag.txt ok")
+        except Exception as e2:
+            log("sd diag: write /t/diag.txt -> %r" % e2)
 
     def _probe_write(self):
         """Пробная запись при старте (F-0016): mkdir может удаться и без
@@ -1141,6 +1193,9 @@ class SdQueue(object):
                 v = tele.get("hdg")
                 if v is not None and 0.0 <= float(v) <= 360.0:
                     row["hdg"] = float("%.1f" % v)
+                v = tele.get("gsig")
+                if v is not None and -113 <= int(v) <= -51:
+                    row["gsig"] = int(v)
             line = json.dumps(row) + "\n"
             with open(path, "a") as f:
                 f.write(line)
@@ -1249,6 +1304,9 @@ class SdQueue(object):
                         v = pt.get("hdg")
                         if isinstance(v, float) and 0.0 <= v <= 360.0:
                             frame_d["hdg"] = float("%.1f" % v)
+                        v = pt.get("gsig")
+                        if isinstance(v, int) and -113 <= v <= -51:
+                            frame_d["gsig"] = v
                         frame = json.dumps(frame_d)
                     except Exception as e:
                         log("sd queue skip line %s:%d (%s)" % (fname, lineno, e))
@@ -2477,11 +2535,11 @@ def run():
             send_self_number_once(ws, leds)
             fix = read_fix()
             if fix:
-                tele = read_gps_telemetry()
+                tele = read_telemetry()
                 if store:
                     store.update(*fix)
                 send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy(), tele=tele), leds)
-                log("location sent lat=%.6f lon=%.6f%s" % (fix, _tele_log(tele)))
+                log("location sent lat=%.6f lon=%.6f%s" % (fix[0], fix[1], _tele_log(tele)))
             else:
                 if store and store.last:
                     stale = store.last
@@ -2618,11 +2676,11 @@ def run():
                 if now >= next_report and fix:
                     phase_mark("send location")
                     _m = uart_mark("s")
-                    tele = read_gps_telemetry()
+                    tele = read_telemetry()
                     send_frame(ws, fmt_location(fix[0], fix[1], read_speed_kph(), False, acc=read_accuracy(), tele=tele), leds)
                     if _m:
                         uart_raw("S")
-                    log("location sent lat=%.6f lon=%.6f%s" % (fix, _tele_log(tele)))
+                    log("location sent lat=%.6f lon=%.6f%s" % (fix[0], fix[1], _tele_log(tele)))
                     next_report = now + report_interval
                 if now >= next_heartbeat:
                     phase_mark("send heartbeat")
@@ -2674,7 +2732,7 @@ def run():
                 if fix:
                     ts = get_utc_ts(gpsmon.active)
                     if ts:
-                        sdq.buffer(ts, fix[0], fix[1], read_speed_kph(), tele=read_gps_telemetry())
+                        sdq.buffer(ts, fix[0], fix[1], read_speed_kph(), tele=read_telemetry())
             time.sleep(0.2)
         backoff = min(cfg.CONNECT_BACKOFF_MAX_S, backoff * 2)
 
